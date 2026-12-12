@@ -450,57 +450,58 @@ fn force_finish_cpu(ram: &mut [u8], kart_slot: u8) -> bool {
     true
 }
 
-#[derive(Default)]
 pub struct AutoFinisher {
-    done: bool,
+    confirmed: [bool; wram::NUM_KART_SLOTS as usize],
+    active: bool,
 }
 
 impl AutoFinisher {
     pub fn new() -> Self {
-        Self::default()
+        Self { confirmed: [false; wram::NUM_KART_SLOTS as usize], active: false }
     }
 
     pub fn reset(&mut self) {
-        self.done = false;
+        self.confirmed = [false; wram::NUM_KART_SLOTS as usize];
+        self.active = false;
+    }
+
+    fn drive(&mut self, ram: &mut [u8], targets: impl Iterator<Item = u8>) {
+        for kart_slot in targets {
+            let idx = kart_slot as usize;
+            if idx >= self.confirmed.len() || self.confirmed[idx] {
+                continue;
+            }
+            if has_finished(ram, kart_slot) {
+                self.confirmed[idx] = true;
+                continue;
+            }
+            force_finish_cpu(ram, kart_slot);
+        }
+    }
+
+    fn all_confirmed(&self, human_kart_slots: &[u8]) -> bool {
+        (0..wram::NUM_KART_SLOTS)
+            .filter(|slot| !human_kart_slots.contains(slot))
+            .all(|slot| self.confirmed[slot as usize])
     }
 
     pub fn poll(&mut self, ram: &mut [u8], human_kart_slots: &[u8]) {
-        if self.done {
+        if !self.active {
+            if !all_humans_finished(ram, human_kart_slots) {
+                return;
+            }
+            self.active = true;
+        }
+        if self.all_confirmed(human_kart_slots) {
             return;
         }
-        if !all_humans_finished(ram, human_kart_slots) {
-            return;
-        }
-
-        let mut all_succeeded = true;
-        for kart_slot in 0..wram::NUM_KART_SLOTS {
-            if human_kart_slots.contains(&kart_slot) {
-                continue;
-            }
-            if has_finished(ram, kart_slot) {
-                continue;
-            }
-            if !force_finish_cpu(ram, kart_slot) {
-                all_succeeded = false;
-            }
-        }
-        self.done = all_succeeded;
+        let targets: Vec<u8> = (0..wram::NUM_KART_SLOTS).filter(|s| !human_kart_slots.contains(s)).collect();
+        self.drive(ram, targets.into_iter());
     }
 
     pub fn force_finish_all(&mut self, ram: &mut [u8]) {
-        if self.done {
-            return;
-        }
-        let mut all_succeeded = true;
-        for kart_slot in 0..wram::NUM_KART_SLOTS {
-            if has_finished(ram, kart_slot) {
-                continue;
-            }
-            if !force_finish_cpu(ram, kart_slot) {
-                all_succeeded = false;
-            }
-        }
-        self.done = all_succeeded;
+        self.active = true;
+        self.drive(ram, 0..wram::NUM_KART_SLOTS);
     }
 }
 

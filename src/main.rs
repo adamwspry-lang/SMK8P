@@ -76,6 +76,29 @@ fn sha1_hex(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+const NTSC_J_SHA1: &str = "cbb853bf911255c1d8eb27cd34fc7855a0dda218";
+const PAL_SHA1: &str = "27d9b4f30d39af75075691344b7bdeedbd32ac19";
+
+fn rom_rejection_message(hash: &str) -> &'static str {
+    if hash == NTSC_J_SHA1 {
+        "This is the NTSC-J ROM, NTSC-U ROM required"
+    } else if hash == PAL_SHA1 {
+        "This is the PAL ROM, NTSC-U ROM required"
+    } else {
+        "Incorrect ROM. A vanilla copy of an NTSC-U ROM is required"
+    }
+}
+
+fn show_rom_rejection_dialog(hash: &str) {
+    let message = rom_rejection_message(hash);
+    eprintln!("REJECTED: ROM hash {hash} -- {message}");
+    rfd::MessageDialog::new()
+        .set_title("Incorrect ROM")
+        .set_description(message)
+        .set_level(rfd::MessageLevel::Error)
+        .show();
+}
+
 fn locate_vanilla_rom() -> PathBuf {
     let rom_location_file = exe_dir().join(ROM_LOCATION_FILE);
 
@@ -83,14 +106,9 @@ fn locate_vanilla_rom() -> PathBuf {
         let remembered_path = PathBuf::from(remembered.trim());
         if remembered_path.exists() {
             match sha1_hex(&remembered_path) {
+                Ok(hash) if hash == KNOWN_GOOD_SHA1 => return remembered_path,
                 Ok(hash) => {
-                    if hash != KNOWN_GOOD_SHA1 {
-                        eprintln!(
-                            "REJECTED: ROM at {remembered_path:?} does not match the known-good hash.\n  expected: {KNOWN_GOOD_SHA1}\n  found:    {hash}\nThis is not the correct ROM -- could be a different region (PAL/NTSC-J), a bad dump, or something that isn't the real ROM at all. Refusing to load it.\nDelete or fix {rom_location_file:?} and re-run to select a different file."
-                        );
-                        std::process::exit(1);
-                    }
-                    return remembered_path;
+                    show_rom_rejection_dialog(&hash);
                 }
                 Err(e) => {
                     eprintln!("Could not hash remembered ROM at {remembered_path:?}: {e}. Re-prompting.");
@@ -101,40 +119,43 @@ fn locate_vanilla_rom() -> PathBuf {
         }
     }
 
-    println!("Please select your vanilla Super Mario Kart (USA) ROM file.");
+    loop {
+        println!("Please select your vanilla Super Mario Kart (USA) ROM file.");
 
-    let picked = rfd::FileDialog::new()
-        .add_filter("SNES ROM", &["sfc", "smc"])
-        .set_title("Locate your Super Mario Kart (USA) ROM")
-        .pick_file()
-        .unwrap_or_else(|| {
-            eprintln!("No file selected. Exiting.");
-            std::process::exit(1);
-        });
-
-    match sha1_hex(&picked) {
-        Ok(hash) => {
-            if hash != KNOWN_GOOD_SHA1 {
-                eprintln!(
-                    "REJECTED: selected ROM does not match the known-good hash.\n  expected: {KNOWN_GOOD_SHA1}\n  found:    {hash}\nThis is not the correct ROM -- could be a different region (PAL/NTSC-J), a bad dump, or something that isn't the real ROM at all. Refusing to load it."
-                );
+        let picked = rfd::FileDialog::new()
+            .add_filter("SNES ROM", &["sfc", "smc"])
+            .set_title("Locate your Super Mario Kart (USA) ROM")
+            .pick_file()
+            .unwrap_or_else(|| {
+                eprintln!("No file selected. Exiting.");
                 std::process::exit(1);
+            });
+
+        match sha1_hex(&picked) {
+            Ok(hash) if hash == KNOWN_GOOD_SHA1 => {
+                if let Some(parent) = rom_location_file.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Err(e) = fs::write(&rom_location_file, picked.to_string_lossy().as_bytes()) {
+                    eprintln!(
+                        "Could not remember ROM location ({rom_location_file:?}): {e}. You'll be asked again next run."
+                    );
+                }
+                return picked;
+            }
+            Ok(hash) => {
+                show_rom_rejection_dialog(&hash);
+            }
+            Err(e) => {
+                eprintln!("Could not hash selected ROM: {e}. Refusing to load an unverifiable file.");
+                rfd::MessageDialog::new()
+                    .set_title("ROM Error")
+                    .set_description(&format!("Could not read the selected file:\n{e}"))
+                    .set_level(rfd::MessageLevel::Error)
+                    .show();
             }
         }
-        Err(e) => {
-            eprintln!("Could not hash selected ROM: {e}. Refusing to load an unverifiable file.");
-            std::process::exit(1);
-        }
     }
-
-    if let Some(parent) = rom_location_file.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Err(e) = fs::write(&rom_location_file, picked.to_string_lossy().as_bytes()) {
-        eprintln!("Could not remember ROM location ({rom_location_file:?}): {e}. You'll be asked again next run.");
-    }
-
-    picked
 }
 
 struct IpsRecord {
