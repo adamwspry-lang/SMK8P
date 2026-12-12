@@ -15,6 +15,16 @@ pub const CURRENT_TILE_TYPE_OFFSET: usize = 0x68;
 
 pub const RNG_ADDR: usize = 0x1F26;
 
+/// Raw theme byte, read by the game's loading routine to pick which palette/graphics
+/// banks get DMA'd in for the track backgrounds, object sprites, and road tileset.
+/// Confirmed: this address holds the ROM's track_themes byte verbatim (unshifted --
+/// extract_tracks.py's decoded THEME field is this value >> 1). Unlike LAP_LINE/
+/// START_POSITION, this almost certainly needs to be written *before* loading does its
+/// palette/graphics DMA, not after (same class of problem the tilemap/VRAM timing bug
+/// was) -- not yet confirmed with a dump that proves the write actually changes what's
+/// drawn, only that this is where the game's own value lives.
+pub const THEME_ADDR: usize = 0x0126;
+
 pub const GAMEMODE_ADDR: usize = 0x0036;
 pub const GAMEMODE_NONE: u8 = 0x00;
 pub const GAMEMODE_IN_RACE: u8 = 0x02;
@@ -71,6 +81,24 @@ pub const TILE_MAP_SIZE: usize = 0x4000;
 pub const TILE_MAP_ROW_STRIDE: usize = 0x80;
 pub const SURFACE_COIN: u8 = 0x1A;
 pub const SURFACE_ITEM_PANEL_UNUSED: u8 = 0x14;
+
+/// Lap-counting line: the Y position a kart must cross to count a lap. Confirmed by
+/// dumping WRAM at race entry and finding this address holds, byte for byte, the first
+/// 16-bit word of the extracted 6-byte LAP_LINE record (community-documented address,
+/// cross-checked against our own dump rather than taken on faith).
+pub const LAP_LINE_Y_ADDR: usize = 0x014A;
+
+/// Per-racer starting-grid position, inside the racer struct (see `racer_offset`).
+/// Confirmed against a real race-entry dump: all 8 slots show a two-lane zigzag grid at
+/// these offsets, and two of those slots' values are an exact match to the first two
+/// 16-bit words of the extracted 6-byte START_POSITION record (920 and 588 respectively
+/// for this track) -- so the ROM record is the grid's base position; each slot's actual
+/// value is some per-slot lane/row offset of it that hasn't been derived yet. Writing the
+/// raw base value into kart slot 0 only (single-player dev use) is an approximation: it
+/// places the local player at the base grid spot, not necessarily the exact lane the real
+/// formula would have put them in.
+pub const RACER_X_POSITION_OFFSET: usize = 0x18;
+pub const RACER_Y_POSITION_OFFSET: usize = 0x1C;
 
 pub const VRAM_UPDATE_FLAG_ADDR: usize = 0x1E20;
 pub const VRAM_UPDATE_GROUP_ADDR: usize = 0x1E22;

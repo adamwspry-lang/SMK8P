@@ -3,6 +3,7 @@ mod lobby;
 mod net;
 mod rng;
 mod settings;
+mod track_inject;
 mod wram;
 mod writer;
 
@@ -549,6 +550,9 @@ struct AppState {
     sync_item_boxes: bool,
     sync_coins: bool,
     sync_rng: bool,
+
+    // TEMPORARY dev hook for custom-track injection testing (see track_inject.rs).
+    dev_track: track_inject::DevTrackHook,
 }
 
 impl AppState {
@@ -634,6 +638,8 @@ impl AppState {
             sync_item_boxes: true,
             sync_coins: true,
             sync_rng: true,
+
+            dev_track: track_inject::DevTrackHook::from_env(),
         }
     }
 
@@ -989,6 +995,13 @@ impl AppState {
     }
 
     fn handle_entered_race_edge(&mut self) {
+        // TEMPORARY: dump WRAM / final tilemap inject (no-op unless SMK_DEV_* env vars are set).
+        self.dev_track.on_race_entered(self.emu.system_ram_mut());
+        // TEMPORARY: dump the game's own VRAM once (for future re-checking), then write our
+        // tilemap into VRAM too so the picture matches the WRAM/collision data above.
+        self.dev_track.dump_vram_if_needed(self.emu.video_ram_ref());
+        self.dev_track.write_vram(self.emu.video_ram_mut());
+
         self.pending_track_index = None;
         self.track_index_injected = true;
 
@@ -1196,6 +1209,9 @@ impl AppState {
                 let entered_loading_edge = loading_bool == wram::LOADING_SCREEN_BOOL_LOADING
                     && self.prev_loading_screen_bool != wram::LOADING_SCREEN_BOOL_LOADING;
                 self.prev_loading_screen_bool = loading_bool;
+
+                // TEMPORARY: custom-track injection window (no-op unless SMK_DEV_TRACK is set).
+                self.dev_track.on_frame(ram, entered_loading_edge);
 
                 if entered_loading_edge {
                     let seed = self.pending_rng_seed.take();
