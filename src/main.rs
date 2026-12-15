@@ -24,13 +24,22 @@ const WIDTH: usize = 256;
 const HEIGHT: usize = 224;
 const TARGET_FPS: f64 = 60.098_812;
 const MAX_CATCHUP_FRAMES: u32 = 4;
-const RACE_TIMEOUT: Duration = Duration::from_secs(220);
+const DEFAULT_RACE_TIMEOUT: Duration = Duration::from_secs(220);
 const THWOMP_ACTIVATION_DELAY_FRAMES: u32 = 37;
 const LIGHTNING_STRIKE_BIT: u8 = 0x08;
 
 const KNOWN_GOOD_SHA1: &str = "47e103d8398cf5b7cbb42b95df3a3c270691163b";
 const ROM_LOCATION_FILE: &str = "roms/rom_location.txt";
 const PATCHED_ROM_PATH: &str = "roms/smk_patched.sfc";
+
+
+const EXPANDED_ROM_SIZE: usize = 0x200000;
+
+
+const HEADER_ROM_SIZE_OFFSET: usize = 0x7FD7;
+const HEADER_CHECKSUM_COMPLEMENT_OFFSET: usize = 0x7FDC;
+const HEADER_CHECKSUM_OFFSET: usize = 0x7FDE;
+const HEADER_ROM_SIZE_CODE_2MB: u8 = 0x0B;
 
 const DEFAULT_SERVER_ADDR: &str = "2.29.45.28:9000";
 const LOCAL_SERVER_ADDR: &str = "127.0.0.1:9000";
@@ -158,6 +167,15 @@ fn locate_vanilla_rom() -> PathBuf {
     }
 }
 
+fn name_to_letters(name: &str) -> Option<[u8; 3]> {
+    let b = name.as_bytes();
+    if b.len() == 3 && b.iter().all(|c| c.is_ascii_uppercase()) {
+        Some([b[0], b[1], b[2]])
+    } else {
+        None
+    }
+}
+
 struct IpsRecord {
     offset: usize,
     data: Vec<u8>,
@@ -218,10 +236,44 @@ fn apply_records(rom: &mut Vec<u8>, records: &[IpsRecord]) {
     for r in records {
         let end = r.offset + r.data.len();
         if end > rom.len() {
+
             rom.resize(end, 0);
         }
         rom[r.offset..end].copy_from_slice(&r.data);
     }
+}
+
+
+fn ensure_rom_expanded(rom: &mut Vec<u8>) {
+    if rom.len() >= EXPANDED_ROM_SIZE {
+        return;
+    }
+    rom.resize(EXPANDED_ROM_SIZE, 0);
+    fixup_lorom_header(rom);
+}
+
+
+fn fixup_lorom_header(rom: &mut [u8]) {
+    if rom.len() <= HEADER_CHECKSUM_OFFSET + 1 {
+        eprintln!("fixup_lorom_header: ROM too small to contain a LoROM header, skipping");
+        return;
+    }
+
+    rom[HEADER_ROM_SIZE_OFFSET] = HEADER_ROM_SIZE_CODE_2MB;
+
+
+    rom[HEADER_CHECKSUM_OFFSET] = 0;
+    rom[HEADER_CHECKSUM_OFFSET + 1] = 0;
+    rom[HEADER_CHECKSUM_COMPLEMENT_OFFSET] = 0;
+    rom[HEADER_CHECKSUM_COMPLEMENT_OFFSET + 1] = 0;
+
+    let checksum: u16 = rom.iter().fold(0u16, |acc, &b| acc.wrapping_add(b as u16));
+    let complement = checksum ^ 0xFFFF;
+
+    rom[HEADER_CHECKSUM_OFFSET] = (checksum & 0xFF) as u8;
+    rom[HEADER_CHECKSUM_OFFSET + 1] = (checksum >> 8) as u8;
+    rom[HEADER_CHECKSUM_COMPLEMENT_OFFSET] = (complement & 0xFF) as u8;
+    rom[HEADER_CHECKSUM_COMPLEMENT_OFFSET + 1] = (complement >> 8) as u8;
 }
 
 fn build_patched_rom(vanilla_path: &Path) -> PathBuf {
@@ -231,6 +283,8 @@ fn build_patched_rom(vanilla_path: &Path) -> PathBuf {
         Ok(bytes) => bytes,
         Err(_) => fs::read(vanilla_path).expect("failed to read vanilla ROM"),
     };
+
+    ensure_rom_expanded(&mut rom);
 
     for (name, patch_bytes) in EMBEDDED_PATCHES {
         let records = match parse_ips(patch_bytes) {
@@ -290,6 +344,7 @@ impl GameFlowWatcher {
         joined_this_frame: bool,
         room_racing: bool,
         start_track: u8,
+        cc: u8,
     ) -> Vec<net::Request> {
         let mut out = Vec::new();
         self.entered_race_edge = false;
@@ -371,7 +426,7 @@ impl GameFlowWatcher {
             && current_lap == wram::LAP_NOT_STARTED_VALUE
             && self.prev_current_lap != wram::LAP_NOT_STARTED_VALUE
         {
-            out.push(net::Request::StartRoom { start_track: start_track as i32 });
+            out.push(net::Request::StartRoom { start_track: start_track as i32, cc: cc as i32 });
         }
 
         if current_lap == wram::FINISHED_LAP_VALUE && self.prev_current_lap == wram::FINISHED_LAP_VALUE {
@@ -534,10 +589,12 @@ struct AppState {
     my_server_slot: Option<wram::ServerSlot>,
     slot_map: wram::SlotMap,
     known_start_pos: HashMap<wram::ServerSlot, u8>,
+    known_names: HashMap<wram::ServerSlot, String>,
 
     pending_start_pos: Option<u8>,
     pending_track_index: Option<u8>,
     track_index_injected: bool,
+    pending_cc: Option<u8>,
     pending_rng_seed: Option<u16>,
     prev_loading_screen_bool: u16,
 
@@ -567,9 +624,9 @@ struct AppState {
     race_rng_seed: Option<u16>,
     lap2_signal_pending: bool,
 
-    sync_item_boxes: bool,
-    sync_coins: bool,
+    item_box_mode: wram::ItemBoxSyncMode,    coin_mode: wram::CoinSyncMode,
     sync_rng: bool,
+    race_timeout: Duration,
 }
 
 impl AppState {
@@ -619,10 +676,12 @@ impl AppState {
             my_server_slot: None,
             slot_map: wram::SlotMap::new(),
             known_start_pos: HashMap::new(),
+            known_names: HashMap::new(),
 
             pending_start_pos: None,
             pending_track_index: None,
             track_index_injected: false,
+            pending_cc: None,
             pending_rng_seed: None,
             prev_loading_screen_bool: 0xFFFF,
 
@@ -652,9 +711,10 @@ impl AppState {
             race_rng_seed: None,
             lap2_signal_pending: false,
 
-            sync_item_boxes: true,
-            sync_coins: true,
+            item_box_mode: wram::ItemBoxSyncMode::Synced,
+            coin_mode: wram::CoinSyncMode::Synced,
             sync_rng: true,
+            race_timeout: DEFAULT_RACE_TIMEOUT,
         }
     }
 
@@ -662,6 +722,17 @@ impl AppState {
         let mut slots: Vec<u8> = vec![wram::LOCAL_KART_SLOT];
         slots.extend(self.slot_map.iter().map(|(_, kart_slot)| kart_slot));
         slots
+    }
+
+    fn build_gp_results_names(&self) -> [Option<[u8; 3]>; wram::NUM_KART_SLOTS as usize] {
+        let mut out = [None; wram::NUM_KART_SLOTS as usize];
+        out[wram::LOCAL_KART_SLOT as usize] = name_to_letters(self.lobby.name_input());
+        for (server_slot, kart_slot) in self.slot_map.iter() {
+            if let Some(name) = self.known_names.get(&server_slot) {
+                out[kart_slot as usize] = name_to_letters(name);
+            }
+        }
+        out
     }
 
     fn rebuild_slot_map(
@@ -689,12 +760,14 @@ impl AppState {
                 }
             }
             self.known_start_pos.insert(slot, member.start_pos as u8);
+            self.known_names.insert(slot, member.name.clone());
         }
 
         for slot in 0..wram::NUM_KART_SLOTS {
             if slot != my_slot && self.slot_map.get(slot).is_some() && !present.contains(&slot) {
                 self.slot_map.free(slot);
                 self.known_start_pos.remove(&slot);
+                self.known_names.remove(&slot);
             }
         }
 
@@ -744,17 +817,20 @@ impl AppState {
         self.pending_start_pos = None;
         self.pending_track_index = None;
         self.track_index_injected = false;
+        self.pending_cc = None;
         self.hazard_sim = HazardSim::None;
         self.race_track_index = None;
         self.race_rng_seed = None;
         self.lap2_signal_pending = false;
         self.hazard_active = false;
-        self.sync_item_boxes = true;
-        self.sync_coins = true;
+        self.item_box_mode = wram::ItemBoxSyncMode::Synced;
+        self.coin_mode = wram::CoinSyncMode::Synced;
         self.sync_rng = true;
+        self.race_timeout = DEFAULT_RACE_TIMEOUT;
 
         self.slot_map = wram::SlotMap::new();
         self.known_start_pos.clear();
+        self.known_names.clear();
         self.racer_mirror = None;
         self.this_race_human_slots = vec![wram::LOCAL_KART_SLOT];
         self.removed_cpu_originals.clear();
@@ -788,7 +864,7 @@ impl AppState {
                     }
                     self.ensure_racer_mirror(udp_token);
                 }
-                ServerEvent::FoldedIn { start_pos, next_track } => {
+                ServerEvent::FoldedIn { start_pos, next_track, next_cc } => {
                     self.awaiting_fold_in = false;
                     if *start_pos > 0 {
                         self.pending_start_pos = Some(*start_pos as u8);
@@ -796,6 +872,7 @@ impl AppState {
                     }
                     if !self.track_index_injected {
                         self.pending_track_index = Some(*next_track as u8);
+                        self.pending_cc = Some(*next_cc as u8);
                     }
                 }
                 ServerEvent::RoomState {
@@ -803,17 +880,23 @@ impl AppState {
                     pending,
                     status,
                     next_track,
+                    next_cc,
                     sync_item_boxes,
+                    item_box_respawn,
                     sync_coins,
+                    coin_respawn,
                     sync_rng,
+                    race_timeout_secs,
                     ..
                 } => {
-                    self.sync_item_boxes = *sync_item_boxes;
-                    self.sync_coins = *sync_coins;
+                    self.item_box_mode = wram::ItemBoxSyncMode::from_wire(*sync_item_boxes, *item_box_respawn);
+                    self.coin_mode = wram::CoinSyncMode::from_wire(*sync_coins, *coin_respawn);
                     self.sync_rng = *sync_rng;
+                    self.race_timeout = Duration::from_secs(*race_timeout_secs as u64);
                     self.room_racing = status == "racing";
                     if self.room_racing && !self.track_index_injected && self.pending_track_index.is_none() {
                         self.pending_track_index = Some(*next_track as u8);
+                        self.pending_cc = Some(*next_cc as u8);
                     }
                     let newly_assigned = self.rebuild_slot_map(active, pending);
 
@@ -845,6 +928,9 @@ impl AppState {
                 _ => {}
             }
         }
+
+        let mut pending_item_box_vram_restores: Vec<u16> = Vec::new();
+        let mut pending_coin_vram_restores: Vec<u16> = Vec::new();
 
         let ram = self.emu.system_ram_mut();
         for event in events {
@@ -989,8 +1075,8 @@ impl AppState {
                         writer::CollectibleKind::Coin
                     };
                     let should_sync = match kind {
-                        writer::CollectibleKind::ItemBox => self.sync_item_boxes,
-                        writer::CollectibleKind::Coin => self.sync_coins,
+                        writer::CollectibleKind::ItemBox => self.item_box_mode.is_synced_at_all(),
+                        writer::CollectibleKind::Coin => self.coin_mode.is_synced_at_all(),
                     };
                     if should_sync {
                         writer::apply_collectible_tile_bytes(
@@ -1004,13 +1090,30 @@ impl AppState {
                         self.pending_collectibles.push_back((*tile_index, kind, *tile_byte0));
                     }
                 }
+                ServerEvent::CollectibleRespawned { tile_index, is_item_box } => {
+                    let kind = if *is_item_box { writer::CollectibleKind::ItemBox } else { writer::CollectibleKind::Coin };
+                    writer::restore_collectible_pristine_bytes(ram, &self.pristine_tile_map, *tile_index, kind);
+                    if *is_item_box {
+                        pending_item_box_vram_restores.push(*tile_index);
+                    } else {
+                        pending_coin_vram_restores.push(*tile_index);
+                    }
+                }
                 _ => {}
             }
+        }
+
+        for tile_index in pending_item_box_vram_restores {
+            writer::restore_item_box_vram(self.emu.video_ram_mut(), &self.pristine_tile_map, tile_index);
+        }
+        for tile_index in pending_coin_vram_restores {
+            writer::restore_coin_vram(self.emu.video_ram_mut(), &self.pristine_tile_map, tile_index);
         }
     }
 
     fn handle_entered_race_edge(&mut self) {
         self.pending_track_index = None;
+        self.pending_cc = None;
         self.track_index_injected = true;
 
         if let Some(seed) = self.pending_rng_seed.take() {
@@ -1140,8 +1243,8 @@ impl AppState {
         let collectible_taken = self.collectible_watcher.poll(self.emu.system_ram_ref(), &self.pristine_tile_map);
         if let Some(writer::CollectibleTaken { tile_index, kind, byte0, byte1 }) = collectible_taken {
             let should_sync = match kind {
-                writer::CollectibleKind::ItemBox => self.sync_item_boxes,
-                writer::CollectibleKind::Coin => self.sync_coins,
+                writer::CollectibleKind::ItemBox => self.item_box_mode.is_synced_at_all(),
+                writer::CollectibleKind::Coin => self.coin_mode.is_synced_at_all(),
             };
             if should_sync {
                 self.lobby.send(net::Request::CollectibleTaken {
@@ -1177,7 +1280,10 @@ impl AppState {
         let human_kart_slots = self.this_race_human_slots.clone();
         writer::apply_non_collision_to_cpus(self.emu.system_ram_mut(), &human_kart_slots);
 
-        let race_timed_out = self.race_start_time.is_some_and(|started| started.elapsed() >= RACE_TIMEOUT);
+        let gp_results_names = self.build_gp_results_names();
+        writer::write_gp_results_names(self.emu.system_ram_mut(), &gp_results_names);
+
+        let race_timed_out = self.race_start_time.is_some_and(|started| started.elapsed() >= self.race_timeout);
         if race_timed_out {
             self.auto_finisher.force_finish_all(self.emu.system_ram_mut());
         } else {
@@ -1341,11 +1447,16 @@ impl eframe::App for AppState {
 
         if self.is_host && !self.track_index_injected {
             self.pending_track_index = Some(self.lobby.start_track());
+            self.pending_cc = Some(self.lobby.cc());
         }
 
         if let Some(track_index) = self.pending_track_index {
             writer::inject_track_index(self.emu.system_ram_mut(), track_index);
             self.race_track_index = Some(track_index);
+        }
+
+        if let Some(cc) = self.pending_cc {
+            writer::inject_cc(self.emu.system_ram_mut(), cc);
         }
 
         let joined_this_frame = lobby_events
@@ -1358,6 +1469,7 @@ impl eframe::App for AppState {
             joined_this_frame,
             self.room_racing,
             self.lobby.start_track(),
+            self.lobby.cc(),
         );
         for request in wram_requests {
             self.lobby.send(request);

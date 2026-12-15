@@ -402,6 +402,10 @@ impl Emulator {
         self.get_ram_mut(RETRO_MEMORY_SYSTEM_RAM)
     }
     #[must_use]
+    pub fn video_ram_mut(&mut self) -> &mut [u8] {
+        self.get_ram_mut(RETRO_MEMORY_VIDEO_RAM)
+    }
+    #[must_use]
     pub fn save_ram(&self) -> &[u8] {
         self.get_ram(RETRO_MEMORY_SAVE_RAM)
     }

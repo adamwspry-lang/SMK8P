@@ -27,6 +27,8 @@ struct OutMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     start_track: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    cc: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     item_type: Option<u8>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     alt_direction: bool,
@@ -43,9 +45,15 @@ struct OutMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     sync_item_boxes: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    item_box_respawn: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     sync_coins: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    coin_respawn: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     sync_rng: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    race_timeout_secs: Option<u32>,
 }
 
 impl OutMessage {
@@ -57,6 +65,7 @@ impl OutMessage {
             public: None,
             slot: None,
             start_track: None,
+            cc: None,
             item_type: None,
             alt_direction: false,
             evicted_owner_slot: None,
@@ -65,8 +74,11 @@ impl OutMessage {
             tile_byte0: None,
             tile_byte1: None,
             sync_item_boxes: None,
+            item_box_respawn: None,
             sync_coins: None,
+            coin_respawn: None,
             sync_rng: None,
+            race_timeout_secs: None,
         }
     }
 }
@@ -76,7 +88,7 @@ pub enum Request {
     CreateRoom { name: String, public: bool },
     JoinRoom { name: String, code: String },
     ListRooms,
-    StartRoom { start_track: i32 },
+    StartRoom { start_track: i32, cc: i32 },
     Ready,
     Kick { slot: i32 },
     LeaveRoom,
@@ -87,7 +99,15 @@ pub enum Request {
     CollectibleTaken { tile_index: u16, tile_byte0: u8, tile_byte1: Option<u8> },
     EnteredLap2,
     LightningUsed,
-    SetRoomOptions { sync_item_boxes: Option<bool>, sync_coins: Option<bool>, sync_rng: Option<bool> },
+    SetRoomOptions {
+        sync_item_boxes: Option<bool>,
+        item_box_respawn: Option<bool>,
+        sync_coins: Option<bool>,
+        coin_respawn: Option<bool>,
+        sync_rng: Option<bool>,
+        race_timeout_secs: Option<u32>,
+        cc: Option<i32>,
+    },
 }
 
 impl From<Request> for OutMessage {
@@ -104,8 +124,9 @@ impl From<Request> for OutMessage {
                 ..OutMessage::bare("join_room")
             },
             Request::ListRooms => OutMessage::bare("list_rooms"),
-            Request::StartRoom { start_track } => OutMessage {
+            Request::StartRoom { start_track, cc } => OutMessage {
                 start_track: Some(start_track),
+                cc: Some(cc),
                 ..OutMessage::bare("start_room")
             },
             Request::Ready => OutMessage::bare("ready"),
@@ -135,10 +156,22 @@ impl From<Request> for OutMessage {
             },
             Request::EnteredLap2 => OutMessage::bare("entered_lap2"),
             Request::LightningUsed => OutMessage::bare("lightning_used"),
-            Request::SetRoomOptions { sync_item_boxes, sync_coins, sync_rng } => OutMessage {
+            Request::SetRoomOptions {
                 sync_item_boxes,
+                item_box_respawn,
                 sync_coins,
+                coin_respawn,
                 sync_rng,
+                race_timeout_secs,
+                cc,
+            } => OutMessage {
+                sync_item_boxes,
+                item_box_respawn,
+                sync_coins,
+                coin_respawn,
+                sync_rng,
+                race_timeout_secs,
+                cc,
                 ..OutMessage::bare("set_room_options")
             },
         }
@@ -167,6 +200,8 @@ struct FoldedIn {
     start_pos: i32,
     #[serde(default)]
     next_track: i32,
+    #[serde(default = "default_cc")]
+    next_cc: i32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -200,18 +235,34 @@ struct RoomState {
     all_active_ready: bool,
     #[serde(default)]
     next_track: i32,
+    #[serde(default = "default_cc")]
+    next_cc: i32,
     #[serde(default)]
     next_rng_seed: i32,
     #[serde(default = "default_true")]
     sync_item_boxes: bool,
+    #[serde(default)]
+    item_box_respawn: bool,
     #[serde(default = "default_true")]
     sync_coins: bool,
+    #[serde(default)]
+    coin_respawn: bool,
     #[serde(default = "default_true")]
     sync_rng: bool,
+    #[serde(default = "default_race_timeout_secs")]
+    race_timeout_secs: u32,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_cc() -> i32 {
+    3
+}
+
+fn default_race_timeout_secs() -> u32 {
+    220
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -250,6 +301,13 @@ struct CollectibleTakenMsg {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct CollectibleRespawnedMsg {
+    tile_index: u16,
+    #[serde(default)]
+    is_item_box: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct RoomClosed {
     reason: String,
 }
@@ -264,7 +322,7 @@ struct ErrorMsg {
 pub enum ServerEvent {
     RoomCreated { code: String, start_pos: i32, udp_token: String },
     Joined { code: String, start_pos: i32, udp_token: String },
-    FoldedIn { start_pos: i32, next_track: i32 },
+    FoldedIn { start_pos: i32, next_track: i32, next_cc: i32 },
     RoomList { rooms: Vec<(String, i32)> },
     RoomState {
         code: String,
@@ -274,10 +332,14 @@ pub enum ServerEvent {
         is_host: Option<bool>,
         all_active_ready: bool,
         next_track: i32,
+        next_cc: i32,
         next_rng_seed: i32,
         sync_item_boxes: bool,
+        item_box_respawn: bool,
         sync_coins: bool,
+        coin_respawn: bool,
         sync_rng: bool,
+        race_timeout_secs: u32,
     },
     RaceStart { rng_seed: i32, slot: i32, start_pos: Option<i32> },
     RoomClosed { reason: String },
@@ -288,6 +350,7 @@ pub enum ServerEvent {
     ItemUsed { owner_slot: i32 },
     ItemDespawning { owner_slot: i32 },
     CollectibleTaken { tile_index: u16, tile_byte0: u8, tile_byte1: Option<u8> },
+    CollectibleRespawned { tile_index: u16, is_item_box: bool },
     Lap2Entered,
     LightningUsed { thrower_slot: i32 },
     Disconnected,
@@ -333,7 +396,11 @@ fn parse_event(line: &str) -> Option<ServerEvent> {
         }
         "folded_in" => {
             let m: FoldedIn = parse_or_log!(FoldedIn, "folded_in", line)?;
-            Some(ServerEvent::FoldedIn { start_pos: m.start_pos, next_track: m.next_track })
+            Some(ServerEvent::FoldedIn {
+                start_pos: m.start_pos,
+                next_track: m.next_track,
+                next_cc: m.next_cc,
+            })
         }
         "room_list" => {
             let m: RoomList = parse_or_log!(RoomList, "room_list", line)?;
@@ -351,10 +418,14 @@ fn parse_event(line: &str) -> Option<ServerEvent> {
                 is_host: m.is_host,
                 all_active_ready: m.all_active_ready,
                 next_track: m.next_track,
+                next_cc: m.next_cc,
                 next_rng_seed: m.next_rng_seed,
                 sync_item_boxes: m.sync_item_boxes,
+                item_box_respawn: m.item_box_respawn,
                 sync_coins: m.sync_coins,
+                coin_respawn: m.coin_respawn,
                 sync_rng: m.sync_rng,
+                race_timeout_secs: m.race_timeout_secs,
             })
         }
         "race_start" => {
@@ -389,6 +460,10 @@ fn parse_event(line: &str) -> Option<ServerEvent> {
                 tile_byte0: m.tile_byte0,
                 tile_byte1: m.tile_byte1,
             })
+        }
+        "collectible_respawned" => {
+            let m: CollectibleRespawnedMsg = parse_or_log!(CollectibleRespawnedMsg, "collectible_respawned", line)?;
+            Some(ServerEvent::CollectibleRespawned { tile_index: m.tile_index, is_item_box: m.is_item_box })
         }
         "kicked" => Some(ServerEvent::Kicked),
         "left" => Some(ServerEvent::Left),

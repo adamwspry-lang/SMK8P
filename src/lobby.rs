@@ -1,4 +1,5 @@
 use crate::net::{LobbyClient, Request, RoomMember, ServerEvent};
+use crate::wram;
 use eframe::egui;
 
 const HOST_COLOR: egui::Color32 = egui::Color32::from_rgb(0, 153, 0);
@@ -46,18 +47,22 @@ pub struct LobbyApp {
     server_addr: String,
 
     start_track_input: u8,
+    cc_input: u8,
 
     show_mushroom_prompt: bool,
     received_first_race_start: bool,
     settings_clicked: bool,
     can_join: bool,
 
-    sync_item_boxes: bool,
-    sync_coins: bool,
+    item_box_mode: wram::ItemBoxSyncMode,
+    coin_mode: wram::CoinSyncMode,
     sync_rng: bool,
+    race_timeout_secs: u32,
 
     show_room_options: bool,
 }
+
+const DEFAULT_RACE_TIMEOUT_SECS: u32 = 220;
 
 impl LobbyApp {
     pub fn new(server_addr: String) -> Self {
@@ -77,13 +82,15 @@ impl LobbyApp {
             last_error: None,
             server_addr,
             start_track_input: 0,
+            cc_input: wram::CC_150,
             show_mushroom_prompt: false,
             received_first_race_start: false,
             settings_clicked: false,
             can_join: true,
-            sync_item_boxes: true,
-            sync_coins: true,
+            item_box_mode: wram::ItemBoxSyncMode::Synced,
+            coin_mode: wram::CoinSyncMode::Synced,
             sync_rng: true,
+            race_timeout_secs: DEFAULT_RACE_TIMEOUT_SECS,
             show_room_options: false,
         }
     }
@@ -102,6 +109,18 @@ impl LobbyApp {
 
     pub fn start_track(&self) -> u8 {
         self.start_track_input
+    }
+
+    pub fn cc(&self) -> u8 {
+        self.cc_input
+    }
+
+    pub fn item_box_mode(&self) -> wram::ItemBoxSyncMode {
+        self.item_box_mode
+    }
+
+    pub fn name_input(&self) -> &str {
+        &self.name_input
     }
 
     fn ensure_connected(&mut self) {
@@ -146,6 +165,7 @@ impl LobbyApp {
             ServerEvent::ItemUsed { .. } => {}
             ServerEvent::ItemDespawning { .. } => {}
             ServerEvent::CollectibleTaken { .. } => {}
+            ServerEvent::CollectibleRespawned { .. } => {}
             ServerEvent::Lap2Entered => {}
             ServerEvent::LightningUsed { .. } => {}
             ServerEvent::RoomState {
@@ -156,10 +176,14 @@ impl LobbyApp {
                 is_host,
                 all_active_ready,
                 next_track: _,
+                next_cc: _,
                 next_rng_seed: _,
                 sync_item_boxes,
+                item_box_respawn,
                 sync_coins,
+                coin_respawn,
                 sync_rng,
+                race_timeout_secs,
             } => {
                 self.room_code = code;
                 self.status = status.clone();
@@ -169,9 +193,10 @@ impl LobbyApp {
                 }
                 self.roster = build_roster(&status, &active, &pending, all_active_ready);
 
-                self.sync_item_boxes = sync_item_boxes;
-                self.sync_coins = sync_coins;
+                self.item_box_mode = wram::ItemBoxSyncMode::from_wire(sync_item_boxes, item_box_respawn);
+                self.coin_mode = wram::CoinSyncMode::from_wire(sync_coins, coin_respawn);
                 self.sync_rng = sync_rng;
+                self.race_timeout_secs = race_timeout_secs;
             }
             ServerEvent::RoomClosed { reason } => {
                 self.last_error = Some(format!("room closed: {reason}"));
@@ -206,9 +231,11 @@ impl LobbyApp {
         self.is_host = false;
         self.received_first_race_start = false;
         self.show_room_options = false;
-        self.sync_item_boxes = true;
-        self.sync_coins = true;
+        self.item_box_mode = wram::ItemBoxSyncMode::Synced;
+        self.coin_mode = wram::CoinSyncMode::Synced;
         self.sync_rng = true;
+        self.race_timeout_secs = DEFAULT_RACE_TIMEOUT_SECS;
+        self.cc_input = wram::CC_100;
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Vec<ServerEvent> {
@@ -336,47 +363,119 @@ impl LobbyApp {
 
             if self.show_room_options {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Start track:");
-                        let mut value = self.start_track_input as i32;
-                        if ui
-                            .add(egui::DragValue::new(&mut value).range(0..=19))
-                            .changed()
-                        {
-                            self.start_track_input = value as u8;
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Start track:");
+                            let mut value = self.start_track_input as i32;
+                            if ui
+                                .add(egui::DragValue::new(&mut value).range(0..=19))
+                                .changed()
+                            {
+                                self.start_track_input = value as u8;
+                            }
+                        });
+                        ui.separator();
+
+                        ui.label("cc:");
+                        let mut cc = self.cc_input;
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut cc, wram::CC_50, "50cc");
+                            ui.radio_value(&mut cc, wram::CC_100, "100cc");
+                            ui.radio_value(&mut cc, wram::CC_150, "150cc");
+                        });
+                        if cc != self.cc_input {
+                            self.cc_input = cc;
+                            self.send(Request::SetRoomOptions {
+                                sync_item_boxes: None,
+                                item_box_respawn: None,
+                                sync_coins: None,
+                                coin_respawn: None,
+                                sync_rng: None,
+                                race_timeout_secs: None,
+                                cc: Some(cc as i32),
+                            });
                         }
+                        ui.separator();
+
+                        ui.label("Item boxes:");
+                        let mut mode = self.item_box_mode;
+                        ui.vertical(|ui| {
+                            ui.radio_value(&mut mode, wram::ItemBoxSyncMode::Off, "Unsynced");
+                            ui.radio_value(&mut mode, wram::ItemBoxSyncMode::Synced, "Synced");
+                            ui.radio_value(&mut mode, wram::ItemBoxSyncMode::Respawn, "Respawn");
+                        });
+                        if mode != self.item_box_mode {
+                            self.item_box_mode = mode;
+                            let (sync_item_boxes, item_box_respawn) = mode.to_wire();
+                            self.send(Request::SetRoomOptions {
+                                sync_item_boxes: Some(sync_item_boxes),
+                                item_box_respawn: Some(item_box_respawn),
+                                sync_coins: None,
+                                coin_respawn: None,
+                                sync_rng: None,
+                                race_timeout_secs: None,
+                                cc: None,
+                            });
+                        }
+                        ui.separator();
+
+                        ui.label("Coins:");
+                        let mut coin_mode = self.coin_mode;
+                        ui.vertical(|ui| {
+                            ui.radio_value(&mut coin_mode, wram::CoinSyncMode::Off, "Unsynced");
+                            ui.radio_value(&mut coin_mode, wram::CoinSyncMode::Synced, "Synced");
+                            ui.radio_value(&mut coin_mode, wram::CoinSyncMode::Respawn, "Respawn");
+                        });
+                        if coin_mode != self.coin_mode {
+                            self.coin_mode = coin_mode;
+                            let (sync_coins, coin_respawn) = coin_mode.to_wire();
+                            self.send(Request::SetRoomOptions {
+                                sync_item_boxes: None,
+                                item_box_respawn: None,
+                                sync_coins: Some(sync_coins),
+                                coin_respawn: Some(coin_respawn),
+                                sync_rng: None,
+                                race_timeout_secs: None,
+                                cc: None,
+                            });
+                        }
+                        ui.separator();
+
+                        let mut sync_rng = self.sync_rng;
+                        if ui.checkbox(&mut sync_rng, "Sync RNG").changed() {
+                            self.sync_rng = sync_rng;
+                            self.send(Request::SetRoomOptions {
+                                sync_item_boxes: None,
+                                item_box_respawn: None,
+                                sync_coins: None,
+                                coin_respawn: None,
+                                sync_rng: Some(sync_rng),
+                                race_timeout_secs: None,
+                                cc: None,
+                            });
+                        }
+                        ui.separator();
+
+                        ui.horizontal(|ui| {
+                            ui.label("Race timeout (seconds):");
+                            let mut value = self.race_timeout_secs;
+                            if ui
+                                .add(egui::DragValue::new(&mut value).range(0..=3600))
+                                .changed()
+                            {
+                                self.race_timeout_secs = value;
+                                self.send(Request::SetRoomOptions {
+                                    sync_item_boxes: None,
+                                    item_box_respawn: None,
+                                    sync_coins: None,
+                                    coin_respawn: None,
+                                    sync_rng: None,
+                                    race_timeout_secs: Some(value),
+                                    cc: None,
+                                });
+                            }
+                        });
                     });
-                    ui.separator();
-
-                    let mut sync_item_boxes = self.sync_item_boxes;
-                    if ui.checkbox(&mut sync_item_boxes, "Sync item boxes").changed() {
-                        self.sync_item_boxes = sync_item_boxes;
-                        self.send(Request::SetRoomOptions {
-                            sync_item_boxes: Some(sync_item_boxes),
-                            sync_coins: None,
-                            sync_rng: None,
-                        });
-                    }
-
-                    let mut sync_coins = self.sync_coins;
-                    if ui.checkbox(&mut sync_coins, "Sync coins").changed() {
-                        self.sync_coins = sync_coins;
-                        self.send(Request::SetRoomOptions {
-                            sync_item_boxes: None,
-                            sync_coins: Some(sync_coins),
-                            sync_rng: None,
-                        });
-                    }
-
-                    let mut sync_rng = self.sync_rng;
-                    if ui.checkbox(&mut sync_rng, "Sync RNG").changed() {
-                        self.sync_rng = sync_rng;
-                        self.send(Request::SetRoomOptions {
-                            sync_item_boxes: None,
-                            sync_coins: None,
-                            sync_rng: Some(sync_rng),
-                        });
-                    }
                 });
             }
             ui.separator();

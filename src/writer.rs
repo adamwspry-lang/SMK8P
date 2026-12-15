@@ -19,6 +19,42 @@ pub fn write_mailbox_bit(ram: &mut [u8], bit: u8, value: bool) {
     }
 }
 
+pub fn write_gp_results_names(ram: &mut [u8], names: &[Option<[u8; 3]>; wram::NUM_KART_SLOTS as usize]) {
+    let base = wram::GP_RESULTS_NAME_TABLE_ADDR;
+    let table_len = wram::NUM_CHARACTERS * wram::GP_RESULTS_ENTRY_STRIDE;
+    if base + table_len > ram.len() {
+        eprintln!("writer: write_gp_results_names: table falls outside WRAM, skipping");
+        return;
+    }
+
+    for kart_slot in 0..wram::NUM_KART_SLOTS {
+        let Some(char_index) = wram::character_index(ram, kart_slot) else { continue };
+        if char_index >= wram::NUM_CHARACTERS {
+            eprintln!(
+                "writer: write_gp_results_names: kart_slot {kart_slot} reported out-of-range character_index {char_index}, skipping"
+            );
+            continue;
+        }
+        let tiles: [u8; 3] = match names[kart_slot as usize] {
+            Some(letters) => [
+                wram::glyph_tile_for_letter(letters[0]),
+                wram::glyph_tile_for_letter(letters[1]),
+                wram::glyph_tile_for_letter(letters[2]),
+            ],
+            None => [wram::GLYPH_TILE_DOTS; 3],
+        };
+
+        let entry_base = base + char_index * wram::GP_RESULTS_ENTRY_STRIDE;
+        for (i, &tile) in tiles.iter().enumerate() {
+            let ptr = u16::from_le_bytes([tile, wram::GLYPH_PTR_HIGH_BYTE]);
+            wr16(ram, entry_base + i * 2, ptr);
+        }
+        wr16(ram, entry_base + 6, 0xFFFF);
+
+        
+    }
+}
+
 pub fn write_rng_seed(ram: &mut [u8], seed: u16) {
     if wram::RNG_ADDR + 1 >= ram.len() {
         eprintln!(
@@ -97,14 +133,16 @@ pub fn write_fish_state(
     ram[base + wram::FISH_TGT2_OFFSET + 1] = tgt2_bytes[1];
 
     const SHADOW_OFFSET: usize = 0x40;
-    ram[base + wram::FISH_POS0_LO_OFFSET + SHADOW_OFFSET] = pos0_bytes[0];
-    ram[base + wram::FISH_POS0_HI_OFFSET + SHADOW_OFFSET] = pos0_bytes[1];
-    ram[base + wram::FISH_VEL0_OFFSET + SHADOW_OFFSET] = vel0_bytes[0];
-    ram[base + wram::FISH_VEL0_OFFSET + SHADOW_OFFSET + 1] = vel0_bytes[1];
-    ram[base + wram::FISH_VEL1_OFFSET + SHADOW_OFFSET] = vel1_bytes[0];
-    ram[base + wram::FISH_VEL1_OFFSET + SHADOW_OFFSET + 1] = vel1_bytes[1];
-    ram[base + wram::FISH_VEL2_OFFSET + SHADOW_OFFSET] = vel2_bytes[0];
-    ram[base + wram::FISH_VEL2_OFFSET + SHADOW_OFFSET + 1] = vel2_bytes[1];
+    if base + SHADOW_OFFSET < wram::ITEM_SLOTS_ADDR {
+        ram[base + wram::FISH_POS0_LO_OFFSET + SHADOW_OFFSET] = pos0_bytes[0];
+        ram[base + wram::FISH_POS0_HI_OFFSET + SHADOW_OFFSET] = pos0_bytes[1];
+        ram[base + wram::FISH_VEL0_OFFSET + SHADOW_OFFSET] = vel0_bytes[0];
+        ram[base + wram::FISH_VEL0_OFFSET + SHADOW_OFFSET + 1] = vel0_bytes[1];
+        ram[base + wram::FISH_VEL1_OFFSET + SHADOW_OFFSET] = vel1_bytes[0];
+        ram[base + wram::FISH_VEL1_OFFSET + SHADOW_OFFSET + 1] = vel1_bytes[1];
+        ram[base + wram::FISH_VEL2_OFFSET + SHADOW_OFFSET] = vel2_bytes[0];
+        ram[base + wram::FISH_VEL2_OFFSET + SHADOW_OFFSET + 1] = vel2_bytes[1];
+    }
 }
 
 pub fn write_thwomp_state(
@@ -190,6 +228,19 @@ pub fn inject_track_index(ram: &mut [u8], track_index: u8) {
     ram[wram::RACE_NUMBER_ADDR + 1] = 0;
     ram[wram::CUP_NUMBER_ADDR] = 0;
     ram[wram::CUP_NUMBER_ADDR + 1] = 0;
+}
+
+pub fn inject_cc(ram: &mut [u8], cc: u8) {
+    if wram::RACE_CC_ADDR + 1 >= ram.len() {
+        eprintln!(
+            "writer: cc write out of bounds: addr {:#x} >= ram len {:#x}",
+            wram::RACE_CC_ADDR,
+            ram.len()
+        );
+        return;
+    }
+    ram[wram::RACE_CC_ADDR] = cc;
+    ram[wram::RACE_CC_ADDR + 1] = 0;
 }
 
 const EXCLUDED_RANGES: &[(u8, u8)] = &[
@@ -1205,6 +1256,85 @@ pub fn apply_collectible_tile_bytes(
         } else {
             eprintln!("apply_collectible_tile_bytes: item-box footprint cell {idx} (addr {addr:#x}) out of range, skipping that cell");
         }
+    }
+}
+
+pub fn restore_collectible_pristine_bytes(
+    ram: &mut [u8],
+    pristine: &PristineTileMap,
+    tile_index: u16,
+    kind: CollectibleKind,
+) {
+    match kind {
+        CollectibleKind::Coin => {
+            let addr = wram::TILE_MAP_BASE + tile_index as usize;
+            if addr >= ram.len() {
+                eprintln!(
+                    "restore_collectible_pristine_bytes: tile_index {tile_index} out of range (addr {addr:#x} >= ram len {:#x}), dropping",
+                    ram.len()
+                );
+                return;
+            }
+            ram[addr] = pristine.get(tile_index);
+        }
+        CollectibleKind::ItemBox => {
+            let old_byte = pristine.get(tile_index);
+            let delta = wram::ITEM_BOX_VRAM_DELTA[(old_byte & 0x03) as usize];
+            let anchor = tile_index.wrapping_add(delta as u16);
+
+            let cells = [
+                anchor,
+                anchor.wrapping_add(1),
+                anchor.wrapping_add(wram::TILE_MAP_ROW_STRIDE as u16),
+                anchor.wrapping_add(wram::TILE_MAP_ROW_STRIDE as u16 + 1),
+            ];
+            for idx in cells {
+                let addr = wram::TILE_MAP_BASE + idx as usize;
+                if addr < ram.len() {
+                    ram[addr] = pristine.get(idx);
+                } else {
+                    eprintln!(
+                        "restore_collectible_pristine_bytes: item-box footprint cell {idx} (addr {addr:#x}) out of range, skipping that cell"
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub fn restore_item_box_vram(vram: &mut [u8], pristine: &PristineTileMap, tile_index: u16) {
+    let old_byte = pristine.get(tile_index);
+    let delta = wram::ITEM_BOX_VRAM_DELTA[(old_byte & 0x03) as usize];
+    let anchor = tile_index.wrapping_add(delta as u16);
+
+    let cells = [
+        anchor,
+        anchor.wrapping_add(1),
+        anchor.wrapping_add(wram::TILE_MAP_ROW_STRIDE as u16),
+        anchor.wrapping_add(wram::TILE_MAP_ROW_STRIDE as u16 + 1),
+    ];
+    for cell in cells {
+        let byte_offset = (cell as usize) * 2;
+        if byte_offset < vram.len() {
+            vram[byte_offset] = pristine.get(cell);
+        } else {
+            eprintln!(
+                "restore_item_box_vram: footprint cell {cell} (byte_offset {byte_offset:#x}) out of range (vram len {:#x}), skipping that cell",
+                vram.len()
+            );
+        }
+    }
+}
+
+pub fn restore_coin_vram(vram: &mut [u8], pristine: &PristineTileMap, tile_index: u16) {
+    let byte_offset = (tile_index as usize) * 2;
+    if byte_offset < vram.len() {
+        vram[byte_offset] = pristine.get(tile_index);
+    } else {
+        eprintln!(
+            "restore_coin_vram: tile_index {tile_index} (byte_offset {byte_offset:#x}) out of range (vram len {:#x}), dropping",
+            vram.len()
+        );
     }
 }
 

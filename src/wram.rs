@@ -22,6 +22,19 @@ pub const GAMEMODE_TITLE: u8 = 0x04;
 pub const GAMEMODE_TRACK_SELECT: u8 = 0x08;
 pub const CUP_NUMBER_ADDR: usize = 0x0150;
 pub const RACE_NUMBER_ADDR: usize = 0x0152;
+pub const RACE_CC_ADDR: usize = 0x0030;
+pub const CC_50: u8 = 0x00;
+pub const CC_100: u8 = 0x02;
+pub const CC_150: u8 = 0x04;
+
+pub fn cc_label(cc: u8) -> &'static str {
+    match cc {
+        CC_50 => "50cc",
+        CC_100 => "100cc",
+        CC_150 => "150cc",
+        _ => "???",
+    }
+}
 
 pub const LAKITU_SCRIPT_PTR_ADDR: usize = 0x1C04;
 pub const LAKITU_PARKED_VALUE: u16 = 0xDC06;
@@ -108,6 +121,19 @@ pub const TRACK_ID_FISH_KB2: u8 = 16;
 pub const TRACK_IDS_THWOMP: [u8; 4] = [3, 8, 13, 19];
 pub const TRACK_IDS_MOLES: [u8; 2] = [7, 15];
 
+pub const CHARACTER_NUMBER_OFFSET: usize = 0x12;
+pub const NUM_CHARACTERS: usize = 8;
+
+pub const GP_RESULTS_HOOK_ROM_OFFSET: usize = 0x5C443; 
+pub const GP_RESULTS_LOOP_END_ROM_OFFSET: usize = 0x5C459; 
+
+pub const GP_RESULTS_NAME_TABLE_ADDR: usize = 0x1F40; 
+pub const GP_RESULTS_ENTRY_STRIDE: usize = 8; 
+
+pub const GLYPH_PTR_HIGH_BYTE: u8 = 0x20; 
+pub const GLYPH_TILE_A: u8 = 0x0A; 
+pub const GLYPH_TILE_DOTS: u8 = 0x25; 
+
 pub fn racer_offset(kart_slot: u8) -> usize {
     RACER_STRUCT_BASE + (kart_slot as usize) * RACER_STRUCT_SIZE
 }
@@ -133,8 +159,80 @@ pub fn is_valid_item_type(raw: u8) -> bool {
     raw < NUM_ITEM_TYPES
 }
 
+pub fn glyph_tile_for_letter(c: u8) -> u8 {
+    debug_assert!(c.is_ascii_uppercase());
+    GLYPH_TILE_A + (c - b'A')
+}
+
+pub fn character_index(ram: &[u8], kart_slot: u8) -> Option<usize> {
+    let addr = racer_offset(kart_slot) + CHARACTER_NUMBER_OFFSET;
+    ram.get(addr).map(|&raw| (raw / 2) as usize)
+}
+
 pub type ServerSlot = u8;
 pub type KartSlot = u8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemBoxSyncMode {
+    Off,
+    Synced,
+    Respawn,
+}
+
+impl ItemBoxSyncMode {
+    pub fn from_wire(synced: bool, respawn: bool) -> Self {
+        if respawn {
+            ItemBoxSyncMode::Respawn
+        } else if synced {
+            ItemBoxSyncMode::Synced
+        } else {
+            ItemBoxSyncMode::Off
+        }
+    }
+
+    pub fn to_wire(self) -> (bool, bool) {
+        match self {
+            ItemBoxSyncMode::Off => (false, false),
+            ItemBoxSyncMode::Synced => (true, false),
+            ItemBoxSyncMode::Respawn => (true, true),
+        }
+    }
+
+    pub fn is_synced_at_all(self) -> bool {
+        !matches!(self, ItemBoxSyncMode::Off)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoinSyncMode {
+    Off,
+    Synced,
+    Respawn,
+}
+
+impl CoinSyncMode {
+    pub fn from_wire(synced: bool, respawn: bool) -> Self {
+        if respawn {
+            CoinSyncMode::Respawn
+        } else if synced {
+            CoinSyncMode::Synced
+        } else {
+            CoinSyncMode::Off
+        }
+    }
+
+    pub fn to_wire(self) -> (bool, bool) {
+        match self {
+            CoinSyncMode::Off => (false, false),
+            CoinSyncMode::Synced => (true, false),
+            CoinSyncMode::Respawn => (true, true),
+        }
+    }
+
+    pub fn is_synced_at_all(self) -> bool {
+        !matches!(self, CoinSyncMode::Off)
+    }
+}
 
 #[derive(Clone)]
 pub struct SlotMap {
