@@ -265,6 +265,10 @@ fn default_sidebar_scale() -> f32 {
     1.0
 }
 
+fn default_dark_mode() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub volume: f32,
@@ -273,6 +277,8 @@ pub struct Settings {
     pub scale: f32,
     #[serde(default = "default_sidebar_scale")]
     pub sidebar_scale: f32,
+    #[serde(default = "default_dark_mode")]
+    pub dark_mode: bool,
 }
 
 impl Default for Settings {
@@ -282,6 +288,7 @@ impl Default for Settings {
             bindings: InputBindings::default(),
             scale: default_scale(),
             sidebar_scale: default_sidebar_scale(),
+            dark_mode: default_dark_mode(),
         }
     }
 }
@@ -354,6 +361,12 @@ impl SettingsWindow {
     }
 
     pub fn draw(&mut self, ctx: &egui::Context, settings: &mut Settings, gilrs: Option<&Gilrs>) {
+        ctx.set_visuals(if settings.dark_mode {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
+
         if !self.open {
             return;
         }
@@ -377,8 +390,9 @@ impl SettingsWindow {
 
                     ui.separator();
                     ui.heading("Display");
-                    ui.add(egui::Slider::new(&mut settings.scale, 1.0..=4.0).text("Scale"));
+                    ui.add(egui::Slider::new(&mut settings.scale, 1.0..=8.0).text("Scale"));
                     ui.add(egui::Slider::new(&mut settings.sidebar_scale, 0.5..=2.0).text("Sidebar Scale"));
+                    ui.checkbox(&mut settings.dark_mode, "Dark mode");
 
                     ui.separator();
                     ui.heading("Input Mapping (Player 1)");

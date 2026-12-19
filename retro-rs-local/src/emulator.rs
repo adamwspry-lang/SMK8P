@@ -967,21 +967,10 @@ unsafe extern "C" fn callback_environment(cmd: u32, data: *mut c_void) -> bool {
                     true
                 }
                 RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY => unsafe {
-                    // Was: ctx.core_path.as_ptr() -- the path to the core's
-                    // dylib/so/dll itself, not a directory. A core that
-                    // appends a filename to "find" its system dir (e.g.
-                    // bsnes looking for DSP firmware) would build a bogus
-                    // path like ".../bsnes_libretro.dylib/DSP1.program.rom"
-                    // and silently fail to load it.
                     *(data.cast()) = ctx.system_dir.as_ptr();
                     true
                 },
                 RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY => unsafe {
-                    // Previously unhandled (fell through to `_ => false`).
-                    // Some cores treat a failed GET_SAVE_DIRECTORY as fatal
-                    // during load rather than just "no save support" --
-                    // reuse the same directory since we don't track a
-                    // separate one.
                     *(data.cast()) = ctx.system_dir.as_ptr();
                     true
                 },
@@ -1001,6 +990,26 @@ unsafe extern "C" fn callback_environment(cmd: u32, data: *mut c_void) -> bool {
                     ctx.memory_map.extend_from_slice(desc_slice);
                     // (Implicitly we also want to drop the old one, which we did by reassigning)
                     true
+                },
+                RETRO_ENVIRONMENT_GET_VARIABLE => unsafe {
+
+                    let var: *mut retro_variable = data.cast();
+                    if var.is_null() || (*var).key.is_null() {
+                        false
+                    } else {
+                        let key = CStr::from_ptr((*var).key).to_string_lossy();
+                        let value: Option<&'static CStr> = match key.as_ref() {
+                            "snes9x_up_down_allowed" => Some(c"enabled"),
+                            _ => None,
+                        };
+                        match value {
+                            Some(v) => {
+                                (*var).value = v.as_ptr();
+                                true
+                            }
+                            None => false,
+                        }
+                    }
                 },
                 _ => false,
             }
