@@ -90,40 +90,91 @@ impl LogicalButton {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum InputSource {
     Keyboard(egui::Key),
     GamepadButton(Button),
     GamepadAxis { axis: Axis, positive: bool },
+    GamepadRawButton(String),
+    GamepadRawAxis { code: String, positive: bool },
 }
 
 impl InputSource {
-    fn describe(self) -> String {
+    fn describe(&self) -> String {
         match self {
             InputSource::Keyboard(key) => format!("{key:?}"),
             InputSource::GamepadButton(b) => format!("Gamepad {b:?}"),
             InputSource::GamepadAxis { axis, positive } => {
-                format!("Gamepad {axis:?} {}", if positive { "+" } else { "-" })
+                format!("Gamepad {axis:?} {}", if *positive { "+" } else { "-" })
+            }
+            InputSource::GamepadRawButton(code) => format!("Gamepad Raw[{code}]"),
+            InputSource::GamepadRawAxis { code, positive } => {
+                format!("Gamepad Raw[{code}] {}", if *positive { "+" } else { "-" })
             }
         }
     }
 
-    fn is_active(self, ctx: &egui::Context, gilrs: Option<&Gilrs>) -> bool {
+    fn is_active(&self, ctx: &egui::Context, gilrs: Option<&Gilrs>) -> bool {
         match self {
-            InputSource::Keyboard(key) => ctx.input(|i| i.key_down(key)),
+            InputSource::Keyboard(key) => ctx.input(|i| i.key_down(*key)),
             InputSource::GamepadButton(button) => {
                 let Some(gilrs) = gilrs else { return false };
-                gilrs.gamepads().any(|(_, pad)| pad.is_pressed(button))
+                gilrs.gamepads().any(|(_, pad)| pad.is_pressed(*button))
             }
             InputSource::GamepadAxis { axis, positive } => {
                 let Some(gilrs) = gilrs else { return false };
                 gilrs.gamepads().any(|(_, pad)| {
-                    pad.axis_data(axis)
-                        .map(|d| if positive { d.value() > AXIS_THRESHOLD } else { d.value() < -AXIS_THRESHOLD })
+                    pad.axis_data(*axis)
+                        .map(|d| if *positive { d.value() > AXIS_THRESHOLD } else { d.value() < -AXIS_THRESHOLD })
                         .unwrap_or(false)
                 })
             }
+            InputSource::GamepadRawButton(code) => {
+                let Some(gilrs) = gilrs else { return false };
+                gilrs.gamepads().any(|(_, pad)| {
+                    pad.state()
+                        .buttons()
+                        .any(|(c, data)| format!("{c:?}") == *code && data.is_pressed())
+                })
+            }
+            InputSource::GamepadRawAxis { code, positive } => {
+                let Some(gilrs) = gilrs else { return false };
+                gilrs.gamepads().any(|(_, pad)| {
+                    pad.state().axes().any(|(c, data)| {
+                        format!("{c:?}") == *code
+                            && if *positive { data.value() > AXIS_THRESHOLD } else { data.value() < -AXIS_THRESHOLD }
+                    })
+                })
+            }
         }
+    }
+}
+
+fn pad_is_unmapped(pad: &gilrs::Gamepad) -> bool {
+    matches!(pad.mapping_source(), gilrs::MappingSource::None)
+}
+
+pub fn log_gamepad_mapping_diagnostics(gilrs: &Gilrs) {
+    let mut any = false;
+    for (id, pad) in gilrs.gamepads() {
+        any = true;
+        let source = pad.mapping_source();
+        let unmapped = pad_is_unmapped(&pad);
+        println!(
+            "[gamepad] id={id:?} name={:?} vendor={:?} mapping_source={source:?} buttons={} axes={}{}",
+            pad.name(),
+            pad.os_name(),
+            pad.state().buttons().count(),
+            pad.state().axes().count(),
+            if unmapped {
+                " -- NO SDL MAPPING: every button/axis on this pad is only reachable via raw-code bindings"
+            } else {
+                " -- has a mapping, but it may not cover every physical button/axis (e.g. a d-pad reported as extra buttons past the usual ~19); unmatched ones still fall back to raw-code bindings automatically"
+            }
+        );
+    }
+    if !any {
+        println!("[gamepad] no gamepads currently connected");
     }
 }
 
@@ -133,6 +184,7 @@ fn poll_any_input(ctx: &egui::Context, gilrs: Option<&Gilrs>) -> Option<InputSou
         return Some(InputSource::Keyboard(key));
     }
     let Some(gilrs) = gilrs else { return None };
+
     for (_, pad) in gilrs.gamepads() {
         for &button in ALL_BUTTONS {
             if pad.is_pressed(button) {
@@ -148,6 +200,21 @@ fn poll_any_input(ctx: &egui::Context, gilrs: Option<&Gilrs>) -> Option<InputSou
                 if v < -AXIS_THRESHOLD {
                     return Some(InputSource::GamepadAxis { axis, positive: false });
                 }
+            }
+        }
+
+        for (code, data) in pad.state().buttons() {
+            if data.is_pressed() {
+                return Some(InputSource::GamepadRawButton(format!("{code:?}")));
+            }
+        }
+        for (code, data) in pad.state().axes() {
+            let v = data.value();
+            if v > AXIS_THRESHOLD {
+                return Some(InputSource::GamepadRawAxis { code: format!("{code:?}"), positive: true });
+            }
+            if v < -AXIS_THRESHOLD {
+                return Some(InputSource::GamepadRawAxis { code: format!("{code:?}"), positive: false });
             }
         }
     }
@@ -182,7 +249,7 @@ impl Default for InputBindings {
 
 impl InputBindings {
     pub fn get(&self, button: LogicalButton) -> Option<InputSource> {
-        self.map.get(&button).copied()
+        self.map.get(&button).cloned()
     }
 
     pub fn set(&mut self, button: LogicalButton, source: InputSource) {
@@ -194,17 +261,28 @@ fn default_scale() -> f32 {
     2.0
 }
 
+fn default_sidebar_scale() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub volume: f32,
     pub bindings: InputBindings,
     #[serde(default = "default_scale")]
     pub scale: f32,
+    #[serde(default = "default_sidebar_scale")]
+    pub sidebar_scale: f32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { volume: 1.0, bindings: InputBindings::default(), scale: default_scale() }
+        Self {
+            volume: 1.0,
+            bindings: InputBindings::default(),
+            scale: default_scale(),
+            sidebar_scale: default_sidebar_scale(),
+        }
     }
 }
 
@@ -300,6 +378,7 @@ impl SettingsWindow {
                     ui.separator();
                     ui.heading("Display");
                     ui.add(egui::Slider::new(&mut settings.scale, 1.0..=4.0).text("Scale"));
+                    ui.add(egui::Slider::new(&mut settings.sidebar_scale, 0.5..=2.0).text("Sidebar Scale"));
 
                     ui.separator();
                     ui.heading("Input Mapping (Player 1)");
@@ -334,6 +413,17 @@ impl SettingsWindow {
                     if ui.button("Reset to defaults").clicked() {
                         settings.bindings = InputBindings::default();
                     }
+
+                    ui.separator();
+                    ui.heading("Diagnostics");
+                    if ui.button("Log controller mapping info").clicked() {
+                        if let Some(gilrs) = gilrs {
+                            log_gamepad_mapping_diagnostics(gilrs);
+                        } else {
+                            println!("[gamepad] gilrs not initialized");
+                        }
+                    }
+                    ui.label("Click, then check the console/log output. Any button or axis not covered by a pad's mapping (common on raphnet adapters, which expose a d-pad and extra buttons past the usual layout) now falls back to raw input codes automatically, whether or not the pad has a mapping at all.");
                 });
             });
         self.open = open;

@@ -2,6 +2,7 @@ mod buttons;
 pub use buttons::Buttons;
 mod emulator;
 pub use emulator::Emulator;
+pub use emulator::MemoryRegion;
 mod error;
 pub use error::*;
 pub mod pixels;

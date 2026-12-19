@@ -32,9 +32,7 @@ const KNOWN_GOOD_SHA1: &str = "47e103d8398cf5b7cbb42b95df3a3c270691163b";
 const ROM_LOCATION_FILE: &str = "roms/rom_location.txt";
 const PATCHED_ROM_PATH: &str = "roms/smk_patched.sfc";
 
-
 const EXPANDED_ROM_SIZE: usize = 0x200000;
-
 
 const HEADER_ROM_SIZE_OFFSET: usize = 0x7FD7;
 const HEADER_CHECKSUM_COMPLEMENT_OFFSET: usize = 0x7FDC;
@@ -47,6 +45,8 @@ const UDP_BIND_ADDR: &str = "0.0.0.0:0";
 const DEFAULT_UDP_BROADCAST_ADDR: &str = "2.29.45.28:9001";
 
 const ICON_BYTES: &[u8] = include_bytes!("../assets/icon_256.png");
+
+const CHARACTER_STALE_GRACE: Duration = Duration::from_secs(4);
 
 include!(concat!(env!("OUT_DIR"), "/embedded_patches.rs"));
 
@@ -236,13 +236,11 @@ fn apply_records(rom: &mut Vec<u8>, records: &[IpsRecord]) {
     for r in records {
         let end = r.offset + r.data.len();
         if end > rom.len() {
-
             rom.resize(end, 0);
         }
         rom[r.offset..end].copy_from_slice(&r.data);
     }
 }
-
 
 fn ensure_rom_expanded(rom: &mut Vec<u8>) {
     if rom.len() >= EXPANDED_ROM_SIZE {
@@ -252,7 +250,6 @@ fn ensure_rom_expanded(rom: &mut Vec<u8>) {
     fixup_lorom_header(rom);
 }
 
-
 fn fixup_lorom_header(rom: &mut [u8]) {
     if rom.len() <= HEADER_CHECKSUM_OFFSET + 1 {
         eprintln!("fixup_lorom_header: ROM too small to contain a LoROM header, skipping");
@@ -260,7 +257,6 @@ fn fixup_lorom_header(rom: &mut [u8]) {
     }
 
     rom[HEADER_ROM_SIZE_OFFSET] = HEADER_ROM_SIZE_CODE_2MB;
-
 
     rom[HEADER_CHECKSUM_OFFSET] = 0;
     rom[HEADER_CHECKSUM_OFFSET + 1] = 0;
@@ -277,14 +273,17 @@ fn fixup_lorom_header(rom: &mut [u8]) {
 }
 
 fn build_patched_rom(vanilla_path: &Path) -> PathBuf {
-    let out_path = exe_dir().join(PATCHED_ROM_PATH);
+    let rom_path = exe_dir().join(PATCHED_ROM_PATH);
 
-    let mut rom = match fs::read(&out_path) {
-        Ok(bytes) => bytes,
-        Err(_) => fs::read(vanilla_path).expect("failed to read vanilla ROM"),
-    };
+    match fs::remove_file(&rom_path) {
+        Ok(()) => println!("Deleted existing patched ROM at {rom_path:?}; recompiling from vanilla."),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("Could not delete existing patched ROM at {rom_path:?}: {e}. Recompiling anyway."),
+    }
 
-    ensure_rom_expanded(&mut rom);
+    let mut base_rom = fs::read(vanilla_path).expect("failed to read vanilla ROM");
+
+    ensure_rom_expanded(&mut base_rom);
 
     for (name, patch_bytes) in EMBEDDED_PATCHES {
         let records = match parse_ips(patch_bytes) {
@@ -294,57 +293,67 @@ fn build_patched_rom(vanilla_path: &Path) -> PathBuf {
                 continue;
             }
         };
-        if !is_patch_applied(&rom, &records) {
-            apply_records(&mut rom, &records);
+        if !is_patch_applied(&base_rom, &records) {
+            apply_records(&mut base_rom, &records);
         }
     }
 
-    if let Some(parent) = out_path.parent() {
+    if let Some(parent) = rom_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    fs::write(&out_path, &rom).expect("failed to write patched ROM");
-    out_path
+    fs::write(&rom_path, &base_rom).unwrap_or_else(|e| panic!("failed to write patched ROM {rom_path:?}: {e}"));
+
+    rom_path
 }
 
 struct GameFlowWatcher {
     prev_gamemode: u8,
     prev_current_lap: u8,
-    prev_lakitu_script_ptr: u16,
     prev_pause_menu_open: bool,
-    has_readied_this_select: bool,
     has_reported_lap2_this_race: bool,
     race_started_fired: bool,
     entered_race_edge: bool,
     should_broadcast: bool,
     left_room_fired: bool,
     at_title_screen: bool,
+
+    sent_ready_this_round: bool,
+
+    cup_select_entered_at: Option<Instant>,
 }
+
+const CUP_SELECT_READY_DELAY: Duration = Duration::from_millis(1500);
 
 impl GameFlowWatcher {
     fn new() -> Self {
         Self {
             prev_gamemode: wram::GAMEMODE_NONE,
             prev_current_lap: 0,
-            prev_lakitu_script_ptr: 0,
             prev_pause_menu_open: false,
-            has_readied_this_select: false,
             has_reported_lap2_this_race: false,
             race_started_fired: false,
             entered_race_edge: false,
             should_broadcast: true,
             left_room_fired: false,
             at_title_screen: false,
+            sent_ready_this_round: false,
+            cup_select_entered_at: None,
         }
+    }
+
+    fn rearm_ready(&mut self) {
+        self.sent_ready_this_round = false;
+    }
+
+    fn at_cup_select(_ram: &[u8], gm: u8) -> bool {
+        gm == wram::GAMEMODE_TRACK_SELECT
     }
 
     fn poll(
         &mut self,
         ram: &[u8],
-        is_host: bool,
         joined_this_frame: bool,
         room_racing: bool,
-        start_track: u8,
-        cc: u8,
     ) -> Vec<net::Request> {
         let mut out = Vec::new();
         self.entered_race_edge = false;
@@ -355,15 +364,13 @@ impl GameFlowWatcher {
 
         if ram.len() <= wram::GAMEMODE_ADDR
             || ram.len() <= local_lap_addr
-            || ram.len() <= wram::LAKITU_SCRIPT_PTR_ADDR + 1
             || ram.len() <= wram::PAUSE_MENU_ADDR
         {
             eprintln!(
-                "GameFlowWatcher::poll: WRAM slice too small (len {:#x}) to read gamemode ({:#x}), local current-lap ({:#x}), Lakitu script pointer ({:#x}), or pause-menu flag ({:#x}) -- core may not have WRAM mapped yet",
+                "GameFlowWatcher::poll: WRAM slice too small (len {:#x}) to read gamemode ({:#x}), local current-lap ({:#x}), or pause-menu flag ({:#x}) -- core may not have WRAM mapped yet",
                 ram.len(),
                 wram::GAMEMODE_ADDR,
                 local_lap_addr,
-                wram::LAKITU_SCRIPT_PTR_ADDR,
                 wram::PAUSE_MENU_ADDR
             );
             return out;
@@ -373,22 +380,16 @@ impl GameFlowWatcher {
         self.at_title_screen = gm == wram::GAMEMODE_TITLE;
 
         if joined_this_frame {
-            self.has_readied_this_select = false;
-        }
-
-        if gm == wram::GAMEMODE_TRACK_SELECT && !room_racing && !self.has_readied_this_select {
-            out.push(net::Request::Ready);
-            self.has_readied_this_select = true;
-        } else if gm != wram::GAMEMODE_TRACK_SELECT {
-            self.has_readied_this_select = false;
+            self.sent_ready_this_round = false;
         }
 
         if gm != wram::GAMEMODE_NONE && gm != self.prev_gamemode {
             if gm == wram::GAMEMODE_IN_RACE {
                 self.entered_race_edge = true;
                 self.prev_current_lap = 0xFF;
-                self.prev_lakitu_script_ptr = 0;
                 self.has_reported_lap2_this_race = false;
+
+                self.sent_ready_this_round = false;
             }
             self.prev_gamemode = gm;
         }
@@ -402,15 +403,26 @@ impl GameFlowWatcher {
             self.left_room_fired = true;
         }
 
-        let lakitu_ptr =
-            u16::from_le_bytes([ram[wram::LAKITU_SCRIPT_PTR_ADDR], ram[wram::LAKITU_SCRIPT_PTR_ADDR + 1]]);
-        if gm == wram::GAMEMODE_IN_RACE
-            && lakitu_ptr == wram::LAKITU_PARKED_VALUE
-            && self.prev_lakitu_script_ptr != wram::LAKITU_PARKED_VALUE
-        {
-            out.push(net::Request::Ready);
+        if Self::at_cup_select(ram, gm) {
+            if self.cup_select_entered_at.is_none() {
+                self.cup_select_entered_at = Some(Instant::now());
+            }
+        } else if gm != wram::GAMEMODE_NONE {
+            self.cup_select_entered_at = None;
         }
-        self.prev_lakitu_script_ptr = lakitu_ptr;
+
+        let at_cup_select_ready = Self::at_cup_select(ram, gm)
+            && self
+                .cup_select_entered_at
+                .is_some_and(|t| t.elapsed() >= CUP_SELECT_READY_DELAY);
+        let at_results_ready = gm == wram::GAMEMODE_RESULTS
+            && ram.len() > wram::RESULTS_READY_ADDR + 1
+            && u16::from_le_bytes([ram[wram::RESULTS_READY_ADDR], ram[wram::RESULTS_READY_ADDR + 1]])
+                >= wram::RESULTS_READY_VALUE;
+        if !self.sent_ready_this_round && (at_cup_select_ready || (room_racing && at_results_ready)) {
+            out.push(net::Request::Ready);
+            self.sent_ready_this_round = true;
+        }
 
         let current_lap = ram[local_lap_addr];
 
@@ -419,14 +431,6 @@ impl GameFlowWatcher {
 
         if current_lap == wram::FINISHED_LAP_VALUE && self.prev_current_lap != wram::FINISHED_LAP_VALUE {
             out.push(net::Request::Finished);
-        }
-
-        if is_host
-            && gm == wram::GAMEMODE_IN_RACE
-            && current_lap == wram::LAP_NOT_STARTED_VALUE
-            && self.prev_current_lap != wram::LAP_NOT_STARTED_VALUE
-        {
-            out.push(net::Request::StartRoom { start_track: start_track as i32, cc: cc as i32 });
         }
 
         if current_lap == wram::FINISHED_LAP_VALUE && self.prev_current_lap == wram::FINISHED_LAP_VALUE {
@@ -563,6 +567,11 @@ impl HazardSim {
 
 struct AppState {
     emu: Emulator,
+    core_path: PathBuf,
+    loaded_rom_mode: lobby::GameMode,
+
+    muted_engine_kart_slots: Vec<u8>,
+
     framebuffer_argb: Vec<u32>,
     framebuffer_rgba8: Vec<u8>,
     frame_dims: (usize, usize),
@@ -600,15 +609,21 @@ struct AppState {
 
     auto_finisher: writer::AutoFinisher,
     race_start_time: Option<Instant>,
+    all_finished_signal: bool,
 
     awaiting_fold_in: bool,
     room_racing: bool,
     this_race_human_slots: Vec<u8>,
+    this_race_game_mode: lobby::GameMode,
     awaiting_title_before_rejoin: bool,
     removed_cpu_originals: HashMap<u8, (u16, u16)>,
 
     throw_watcher: writer::ThrowWatcher,
     pending_item_spawns: VecDeque<(u8, u8, bool)>,
+    held_item_watcher: writer::HeldItemWatcher,
+    checkpoint_watcher: writer::CheckpointWatcher,
+    checkpoint_gaps: HashMap<wram::ServerSlot, i64>,
+    item_map: HashMap<wram::ServerSlot, usize>,
     lightning_watcher: writer::LightningWatcher,
     pending_lightning_uses: VecDeque<u8>,
     remote_lightning_in_flight: bool,
@@ -626,11 +641,19 @@ struct AppState {
 
     item_box_mode: wram::ItemBoxSyncMode,    coin_mode: wram::CoinSyncMode,
     sync_rng: bool,
+    broadcast_items: bool,
     race_timeout: Duration,
+
+    character_stale_guard: HashMap<u8, (Option<usize>, Instant)>,
 }
 
 impl AppState {
-    fn new(emu: Emulator, lobby: LobbyApp, udp_server_addr: &str) -> Self {
+    fn new(
+        emu: Emulator,
+        lobby: LobbyApp,
+        udp_server_addr: &str,
+        core_path: PathBuf,
+    ) -> Self {
         let sample_rate = emu.get_audio_sample_rate();
         let settings = Settings::load();
         let audio = match AudioOutput::new(sample_rate, settings.volume) {
@@ -650,6 +673,8 @@ impl AppState {
 
         Self {
             emu,
+            core_path,
+            loaded_rom_mode: lobby::GameMode::GrandPrix,
             framebuffer_argb: vec![0; WIDTH * HEIGHT],
             framebuffer_rgba8: vec![0; WIDTH * HEIGHT * 4],
             frame_dims: (WIDTH, HEIGHT),
@@ -659,6 +684,7 @@ impl AppState {
 
             last_tick: Instant::now(),
             accumulator: Duration::ZERO,
+            muted_engine_kart_slots: vec![1],
 
             settings,
             settings_window: SettingsWindow::new(),
@@ -687,15 +713,21 @@ impl AppState {
 
             auto_finisher: writer::AutoFinisher::new(),
             race_start_time: None,
+            all_finished_signal: false,
 
             awaiting_fold_in: false,
             room_racing: false,
             this_race_human_slots: vec![wram::LOCAL_KART_SLOT],
+            this_race_game_mode: lobby::GameMode::default(),
             awaiting_title_before_rejoin: false,
             removed_cpu_originals: HashMap::new(),
 
             throw_watcher: writer::ThrowWatcher::new(),
             pending_item_spawns: VecDeque::new(),
+            held_item_watcher: writer::HeldItemWatcher::new(),
+            checkpoint_watcher: writer::CheckpointWatcher::new(),
+            checkpoint_gaps: HashMap::new(),
+            item_map: HashMap::new(),
             lightning_watcher: writer::LightningWatcher::new(),
             pending_lightning_uses: VecDeque::new(),
             remote_lightning_in_flight: false,
@@ -714,7 +746,9 @@ impl AppState {
             item_box_mode: wram::ItemBoxSyncMode::Synced,
             coin_mode: wram::CoinSyncMode::Synced,
             sync_rng: true,
+            broadcast_items: true,
             race_timeout: DEFAULT_RACE_TIMEOUT,
+            character_stale_guard: HashMap::new(),
         }
     }
 
@@ -765,13 +799,90 @@ impl AppState {
 
         for slot in 0..wram::NUM_KART_SLOTS {
             if slot != my_slot && self.slot_map.get(slot).is_some() && !present.contains(&slot) {
+                if let Some(kart_slot) = self.slot_map.get(slot) {
+                    let stale_value = wram::character_index(self.emu.system_ram_ref(), kart_slot);
+                    self.character_stale_guard.insert(kart_slot, (stale_value, Instant::now()));
+                }
                 self.slot_map.free(slot);
                 self.known_start_pos.remove(&slot);
                 self.known_names.remove(&slot);
+                self.item_map.remove(&slot);
+                self.checkpoint_gaps.remove(&slot);
             }
         }
 
         newly_assigned
+    }
+
+    fn build_character_map(&mut self) -> HashMap<i32, usize> {
+        let mut map = HashMap::new();
+
+        if let Some(my_slot) = self.my_server_slot {
+            if let Some(idx) = self.read_character_guarded(wram::LOCAL_KART_SLOT) {
+                map.insert(my_slot as i32, idx);
+            }
+        }
+
+        let remote_slots: Vec<(wram::ServerSlot, wram::KartSlot)> = self.slot_map.iter().collect();
+        for (server_slot, kart_slot) in remote_slots {
+            if let Some(idx) = self.read_character_guarded(kart_slot) {
+                map.insert(server_slot as i32, idx);
+            }
+        }
+
+        map
+    }
+
+    fn build_rank_map(&mut self) -> HashMap<i32, usize> {
+        let mut map = HashMap::new();
+        let ordered = wram::rank_ordered_kart_slots(self.emu.system_ram_ref());
+
+        if let Some(my_slot) = self.my_server_slot {
+            if let Some(pos) = ordered.iter().position(|&slot| slot == wram::LOCAL_KART_SLOT) {
+                map.insert(my_slot as i32, pos);
+            }
+        }
+
+        for (server_slot, kart_slot) in self.slot_map.iter() {
+            if let Some(pos) = ordered.iter().position(|&slot| slot == kart_slot) {
+                map.insert(server_slot as i32, pos);
+            }
+        }
+
+        map
+    }
+
+    fn build_item_map(&self) -> HashMap<i32, usize> {
+
+        let ram = self.emu.system_ram_ref();
+        let finished = |server_slot: wram::ServerSlot| -> bool {
+            let kart_slot = if Some(server_slot) == self.my_server_slot {
+                Some(wram::LOCAL_KART_SLOT)
+            } else {
+                self.slot_map.get(server_slot)
+            };
+            kart_slot
+                .and_then(|k| ram.get(wram::racer_offset(k) + wram::CURRENT_LAP_OFFSET).copied())
+                .is_some_and(|lap| lap == wram::FINISHED_LAP_VALUE)
+        };
+        self.item_map
+            .iter()
+            .filter(|&(&server_slot, _)| !finished(server_slot))
+            .map(|(&server_slot, &icon)| (server_slot as i32, icon))
+            .collect()
+    }
+
+    fn read_character_guarded(&mut self, kart_slot: u8) -> Option<usize> {
+        let current = wram::character_index(self.emu.system_ram_ref(), kart_slot);
+
+        if let Some((stale_value, set_at)) = self.character_stale_guard.get(&kart_slot).copied() {
+            if set_at.elapsed() < CHARACTER_STALE_GRACE && current == stale_value {
+                return None;
+            }
+            self.character_stale_guard.remove(&kart_slot);
+        }
+
+        current
     }
 
     fn ensure_racer_mirror(&mut self, udp_token: &str) {
@@ -826,6 +937,7 @@ impl AppState {
         self.item_box_mode = wram::ItemBoxSyncMode::Synced;
         self.coin_mode = wram::CoinSyncMode::Synced;
         self.sync_rng = true;
+        self.broadcast_items = true;
         self.race_timeout = DEFAULT_RACE_TIMEOUT;
 
         self.slot_map = wram::SlotMap::new();
@@ -842,6 +954,10 @@ impl AppState {
     fn reset_item_sync_state(&mut self) {
         self.throw_watcher = writer::ThrowWatcher::new();
         self.pending_item_spawns.clear();
+        self.held_item_watcher = writer::HeldItemWatcher::new();
+        self.item_map.clear();
+        self.checkpoint_watcher = writer::CheckpointWatcher::new();
+        self.checkpoint_gaps.clear();
         self.lightning_watcher = writer::LightningWatcher::new();
         self.pending_lightning_uses.clear();
         self.remote_lightning_in_flight = false;
@@ -874,6 +990,8 @@ impl AppState {
                         self.pending_track_index = Some(*next_track as u8);
                         self.pending_cc = Some(*next_cc as u8);
                     }
+
+                    self.game_flow.rearm_ready();
                 }
                 ServerEvent::RoomState {
                     active,
@@ -886,9 +1004,15 @@ impl AppState {
                     sync_coins,
                     coin_respawn,
                     sync_rng,
+                    broadcast_items,
                     race_timeout_secs,
                     ..
                 } => {
+                    if *broadcast_items != self.broadcast_items {
+                        self.item_map.clear();
+                        self.held_item_watcher = writer::HeldItemWatcher::new();
+                    }
+                    self.broadcast_items = *broadcast_items;
                     self.item_box_mode = wram::ItemBoxSyncMode::from_wire(*sync_item_boxes, *item_box_respawn);
                     self.coin_mode = wram::CoinSyncMode::from_wire(*sync_coins, *coin_respawn);
                     self.sync_rng = *sync_rng;
@@ -913,7 +1037,11 @@ impl AppState {
                     let still_human = self.human_kart_slots();
                     self.this_race_human_slots.retain(|slot| still_human.contains(slot));
                 }
-                ServerEvent::RaceStart { slot, start_pos, .. } => {
+                ServerEvent::RaceStart { slot, start_pos, track, .. } => {
+
+                    if let Some(t) = track {
+                        self.pending_track_index = Some(*t as u8);
+                    }
                     if self.my_server_slot.is_none() {
                         self.my_server_slot = Some(*slot as wram::ServerSlot);
                     }
@@ -935,16 +1063,11 @@ impl AppState {
         let ram = self.emu.system_ram_mut();
         for event in events {
             match event {
-                ServerEvent::RoomState { status, is_host, all_active_ready, next_rng_seed, .. } => {
+                ServerEvent::RoomState { is_host, all_active_ready: _, next_rng_seed, .. } => {
                     if let Some(host) = is_host {
                         self.is_host = *host;
                     }
-                    let can_enter = match is_host {
-                        Some(true) => *all_active_ready,
-                        Some(false) | None => status == "racing" && !self.awaiting_fold_in,
-                    };
-                    writer::write_mailbox_bit(ram, wram::CAN_ENTER_RACE_BIT, can_enter);
-                    self.lobby.set_mushroom_prompt(can_enter);
+
                     self.pending_rng_seed = Some(*next_rng_seed as u16);
                 }
                 ServerEvent::Left
@@ -955,11 +1078,17 @@ impl AppState {
                     writer::write_mailbox_bit(ram, wram::ALL_READY_BIT, false);
                     self.lobby.set_mushroom_prompt(false);
                 }
+                ServerEvent::AllFinished => {
+                    self.all_finished_signal = true;
+                }
                 ServerEvent::Lap2Entered => {
                     self.lap2_signal_pending = true;
                 }
                 ServerEvent::RaceStart { .. } => {
+
+                    writer::write_mailbox_bit(ram, wram::CAN_ENTER_RACE_BIT, true);
                     writer::write_mailbox_bit(ram, wram::ALL_READY_BIT, true);
+                    self.lobby.set_mushroom_prompt(true);
                     self.race_start_time = Some(Instant::now());
                     self.hazard_active = true;
                 }
@@ -1068,6 +1197,23 @@ impl AppState {
                     }
                     Err(_) => eprintln!("ItemDespawning event: owner_slot {owner_slot} out of range -- ignoring"),
                 },
+                ServerEvent::CheckpointGap { slot, gap_ms } => match wram::ServerSlot::try_from(*slot) {
+                    Ok(server_slot) => {
+                        self.checkpoint_gaps.insert(server_slot, *gap_ms);
+                    }
+                    Err(_) => eprintln!("CheckpointGap event: slot {slot} out of range -- ignoring"),
+                },
+                ServerEvent::ItemHeld { owner_slot, icon } => match wram::ServerSlot::try_from(*owner_slot) {
+                    Ok(owner_server_slot) => match icon {
+                        Some(idx) => {
+                            self.item_map.insert(owner_server_slot, *idx as usize);
+                        }
+                        None => {
+                            self.item_map.remove(&owner_server_slot);
+                        }
+                    },
+                    Err(_) => eprintln!("ItemHeld event: owner_slot {owner_slot} out of range -- ignoring"),
+                },
                 ServerEvent::CollectibleTaken { tile_index, tile_byte0, tile_byte1 } => {
                     let kind = if tile_byte1.is_some() {
                         writer::CollectibleKind::ItemBox
@@ -1111,6 +1257,23 @@ impl AppState {
         }
     }
 
+    fn patch_kart_bump_byte(&mut self, mode: lobby::GameMode) {
+        writer::write_mailbox_bit(
+            self.emu.system_ram_mut(),
+            wram::TT_COLLISION_DISABLE_BIT,
+            mode == lobby::GameMode::TimeTrial,
+        );
+    }
+
+    fn ensure_rom_for_mode(&mut self, mode: lobby::GameMode) {
+        if self.loaded_rom_mode == mode {
+            return;
+        }
+
+        self.patch_kart_bump_byte(mode);
+        self.loaded_rom_mode = mode;
+    }
+
     fn handle_entered_race_edge(&mut self) {
         self.pending_track_index = None;
         self.pending_cc = None;
@@ -1144,6 +1307,7 @@ impl AppState {
 
         self.auto_finisher.reset();
         self.race_start_time = None;
+        self.all_finished_signal = false;
 
         if let Some(mirror) = &mut self.racer_mirror {
             mirror.reset_for_new_race();
@@ -1165,9 +1329,30 @@ impl AppState {
                 .collect();
             writer::run_startup_placement(self.emu.system_ram_mut(), my_start_pos, &others);
         }
+
+        self.this_race_game_mode = self.lobby.game_mode();
+
+        self.ensure_rom_for_mode(self.this_race_game_mode);
+
+        if self.this_race_game_mode == lobby::GameMode::TimeTrial {
+            match self.race_track_index {
+                Some(track_index) => {
+                    writer::place_all_at_tt_spawn(
+                        self.emu.system_ram_mut(),
+                        &occupied_kart_slots,
+                        track_index,
+                    );
+                }
+                None => eprintln!(
+                    "handle_entered_race_edge: TimeTrial mode but race_track_index is None -- leaving karts at GP grid positions"
+                ),
+            }
+        }
     }
 
     fn run_in_race_sync(&mut self) {
+        writer::sync_lap_counter_display(self.emu.system_ram_mut());
+
         self.pristine_tile_map.capture_once(self.emu.system_ram_ref());
 
         if let (Some(mirror), Some(my_slot)) = (&mut self.racer_mirror, self.my_server_slot) {
@@ -1214,6 +1399,24 @@ impl AppState {
             }
         } else if lightning_edge {
             self.lobby.send(net::Request::LightningUsed);
+        }
+
+        if !self.broadcast_items {
+        } else if let Some(new_icon) = self.held_item_watcher.poll(self.emu.system_ram_ref()) {
+            match (self.my_server_slot, new_icon) {
+                (Some(my_slot), Some(idx)) => {
+                    self.item_map.insert(my_slot, idx);
+                }
+                (Some(my_slot), None) => {
+                    self.item_map.remove(&my_slot);
+                }
+                (None, _) => {}
+            }
+            self.lobby.send(net::Request::ItemHeld { icon: new_icon.map(|idx| idx as u8) });
+        }
+
+        if let Some(progress) = self.checkpoint_watcher.poll(self.emu.system_ram_ref()) {
+            self.lobby.send(net::Request::Checkpoint { progress });
         }
 
         let consumed_owners = self.consume_watcher.poll(self.emu.system_ram_ref());
@@ -1284,7 +1487,7 @@ impl AppState {
         writer::write_gp_results_names(self.emu.system_ram_mut(), &gp_results_names);
 
         let race_timed_out = self.race_start_time.is_some_and(|started| started.elapsed() >= self.race_timeout);
-        if race_timed_out {
+        if race_timed_out || self.all_finished_signal {
             self.auto_finisher.force_finish_all(self.emu.system_ram_mut());
         } else {
             self.auto_finisher.poll(self.emu.system_ram_mut(), &human_kart_slots);
@@ -1308,7 +1511,19 @@ impl AppState {
 
         let mut stepped = 0;
         while self.accumulator >= frame_duration && stepped < MAX_CATCHUP_FRAMES {
+
+            writer::mute_engine_audio(self.emu.system_ram_mut(), &self.muted_engine_kart_slots);
+
+            writer::suppress_cpu_nearest_kart_detection(
+                self.emu.system_ram_mut(),
+                &self.this_race_human_slots,
+            );
+
             self.emu.run([p1, p2]);
+
+            writer::suppress_cpu_doppler(self.emu.system_ram_mut(), &self.this_race_human_slots);
+
+            writer::inject_custom_tiles(self.emu.video_ram_mut());
 
             if let Some(audio) = &self.audio {
                 let _ = self.emu.peek_audio_sample(|samples| audio.push_samples(samples));
@@ -1345,6 +1560,20 @@ impl AppState {
                 let lap2_this_frame = std::mem::take(&mut self.lap2_signal_pending);
                 self.hazard_sim.step(lap2_this_frame);
                 self.hazard_sim.write_into(ram);
+            }
+
+            if in_race_now && self.this_race_game_mode == lobby::GameMode::TimeTrial {
+                let other_kart_slots: Vec<u8> =
+                    (0..wram::NUM_KART_SLOTS).filter(|&slot| slot != wram::LOCAL_KART_SLOT).collect();
+                writer::ghost_non_collision_for(ram, &other_kart_slots);
+            }
+
+            if in_race_now {
+                writer::write_mailbox_bit(
+                    ram,
+                    wram::TT_COLLISION_DISABLE_BIT,
+                    self.this_race_game_mode == lobby::GameMode::TimeTrial,
+                );
             }
 
             self.accumulator -= frame_duration;
@@ -1425,14 +1654,45 @@ impl eframe::App for AppState {
         self.update_texture(ctx);
         let (fb_w, fb_h) = self.frame_dims;
 
-        let side_panel_width = (ctx.screen_rect().width() * 0.25).max(180.0);
+        let side_panel_width = (ctx.screen_rect().width() * 0.25).max(180.0) * self.settings.sidebar_scale;
+
+        let character_map = self.build_character_map();
+        self.lobby.set_character_map(character_map);
+        let item_map = self.build_item_map();
+        self.lobby.set_item_map(item_map);
+        let rank_map = self.build_rank_map();
+        self.lobby.set_rank_map(rank_map);
+        self.lobby
+            .set_gap_map(self.checkpoint_gaps.iter().map(|(&s, &g)| (s as i32, g)).collect());
 
         let mut lobby_events: Vec<ServerEvent> = Vec::new();
         egui::SidePanel::right("lobby_panel")
             .resizable(false)
             .exact_width(side_panel_width)
             .show(ctx, |ui| {
-                lobby_events = self.lobby.ui(ui);
+                let sidebar_scale = self.settings.sidebar_scale;
+                for font_id in ui.style_mut().text_styles.values_mut() {
+                    font_id.size *= sidebar_scale;
+                }
+                let item_spacing_y = {
+                    let spacing = ui.spacing_mut();
+                    spacing.item_spacing *= sidebar_scale;
+                    spacing.button_padding *= sidebar_scale;
+                    spacing.icon_width *= sidebar_scale;
+                    spacing.interact_size *= sidebar_scale;
+                    spacing.item_spacing.y
+                };
+
+                let body_row_height = ui.text_style_height(&egui::TextStyle::Body);
+                let stats_height = body_row_height * 2.0 + item_spacing_y;
+                let scroll_height = (ui.available_height() - stats_height).max(0.0);
+
+                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(scroll_height).show(
+                    ui,
+                    |ui| {
+                        lobby_events = self.lobby.ui(ui);
+                    },
+                );
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::RIGHT), |ui| {
                     let color = if self.current_fps < 59.0 {
@@ -1441,12 +1701,31 @@ impl eframe::App for AppState {
                         egui::Color32::from_gray(140)
                     };
                     ui.colored_label(color, format!("{:.0} FPS", self.current_fps));
+
+                    match self.lobby.latency_ms() {
+                        Some(ms) => {
+                            let latency_color = if ms >= 150.0 {
+                                egui::Color32::RED
+                            } else if ms >= 80.0 {
+                                egui::Color32::from_rgb(230, 200, 0)
+                            } else {
+                                egui::Color32::from_gray(140)
+                            };
+                            ui.colored_label(latency_color, format!("{ms:.0} ms"));
+                        }
+                        None => {
+                            ui.colored_label(egui::Color32::from_gray(140), "-- ms");
+                        }
+                    }
                 });
             });
         self.handle_server_events_for_wram(&lobby_events);
 
         if self.is_host && !self.track_index_injected {
-            self.pending_track_index = Some(self.lobby.start_track());
+
+            if self.lobby.track_mode() != lobby::TrackMode::Random {
+                self.pending_track_index = Some(self.lobby.start_track());
+            }
             self.pending_cc = Some(self.lobby.cc());
         }
 
@@ -1465,17 +1744,14 @@ impl eframe::App for AppState {
 
         let wram_requests = self.game_flow.poll(
             self.emu.system_ram_ref(),
-            self.is_host,
             joined_this_frame,
             self.room_racing,
-            self.lobby.start_track(),
-            self.lobby.cc(),
         );
         for request in wram_requests {
             self.lobby.send(request);
         }
 
-        if self.game_flow.left_room_fired {
+        if self.game_flow.left_room_fired || self.lobby.take_leave_room_clicked() {
             self.awaiting_title_before_rejoin = true;
         }
         if self.game_flow.at_title_screen {
@@ -1517,7 +1793,7 @@ impl eframe::App for AppState {
 
 fn main() {
     let vanilla_rom = locate_vanilla_rom();
-    let patched_rom = build_patched_rom(&vanilla_rom);
+    let rom = build_patched_rom(&vanilla_rom);
 
     let core_filename = if cfg!(target_os = "windows") {
         "snes9x_libretro.dll"
@@ -1532,7 +1808,7 @@ fn main() {
         std::process::exit(1);
     }
 
-    let emu = Emulator::create(&core_path, &patched_rom);
+    let emu = Emulator::create(&core_path, &rom);
 
     let server_addr = if std::env::args().any(|a| a == "--local") {
         LOCAL_SERVER_ADDR.to_string()
@@ -1555,7 +1831,9 @@ fn main() {
     eframe::run_native(
         "SMK8P",
         native_options,
-        Box::new(move |_cc| Ok(Box::new(AppState::new(emu, lobby, &udp_broadcast_addr)))),
+        Box::new(move |_cc| {
+            Ok(Box::new(AppState::new(emu, lobby, &udp_broadcast_addr, core_path)))
+        }),
     )
     .expect("eframe failed");
 }

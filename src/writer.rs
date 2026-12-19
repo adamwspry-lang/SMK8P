@@ -50,8 +50,6 @@ pub fn write_gp_results_names(ram: &mut [u8], names: &[Option<[u8; 3]>; wram::NU
             wr16(ram, entry_base + i * 2, ptr);
         }
         wr16(ram, entry_base + 6, 0xFFFF);
-
-        
     }
 }
 
@@ -212,6 +210,30 @@ pub fn write_mole_state(ram: &mut [u8], slot_index: usize, pos: i16, vel: i16, s
     let cd_bytes = (cd as i16).to_le_bytes();
     ram[base + wram::MOLE_CD_OFFSET] = cd_bytes[0];
     ram[base + wram::MOLE_CD_OFFSET + 1] = cd_bytes[1];
+}
+
+pub fn sync_lap_counter_display(ram: &mut [u8]) {
+    let lap_addr = wram::racer_offset(wram::LOCAL_KART_SLOT) + wram::CURRENT_LAP_OFFSET;
+    if lap_addr >= ram.len() || wram::LAP_COUNTER_DISPLAY_ADDR >= ram.len() {
+        eprintln!(
+            "writer: sync_lap_counter_display: addr {:#x}/{:#x} out of bounds for ram len {:#x}",
+            lap_addr,
+            wram::LAP_COUNTER_DISPLAY_ADDR,
+            ram.len()
+        );
+        return;
+    }
+
+    let lap_byte = ram[lap_addr];
+    let value = if lap_byte <= wram::LAP_COUNTER_CLAMP_FLOOR_SOURCE {
+        wram::LAP_COUNTER_CLAMP_FLOOR_VALUE
+    } else if lap_byte >= wram::LAP_COUNTER_CLAMP_CEILING_SOURCE {
+        wram::LAP_COUNTER_CLAMP_CEILING_VALUE
+    } else {
+        lap_byte - wram::LAP_COUNTER_BASE_SUBTRAHEND
+    };
+
+    ram[wram::LAP_COUNTER_DISPLAY_ADDR] = value;
 }
 
 pub fn inject_track_index(ram: &mut [u8], track_index: u8) {
@@ -394,6 +416,86 @@ pub fn remove_unoccupied_cpus(ram: &mut [u8], occupied_kart_slots: &[u8]) -> Has
     disabled
 }
 
+pub fn mute_engine_audio(ram: &mut [u8], kart_slots: &[u8]) {
+    for &kart_slot in kart_slots {
+        let pitch_addr = wram::racer_offset(kart_slot) + wram::ENGINE_PITCH_OFFSET;
+        if pitch_addr + 1 >= ram.len() {
+            eprintln!("writer: mute_engine_audio: kart slot {kart_slot} engine-pitch offset falls outside WRAM, skipping");
+            continue;
+        }
+        ram[pitch_addr] = 0;
+        ram[pitch_addr + 1] = 0;
+    }
+}
+
+fn nearest_kart_to_local_player(ram: &[u8]) -> Option<u8> {
+    let base = wram::racer_offset(wram::LOCAL_KART_SLOT);
+    let read_u16 = |offset: usize| -> Option<u16> {
+        let addr = base + offset;
+        Some(u16::from_le_bytes([*ram.get(addr)?, *ram.get(addr + 1)?]))
+    };
+    let dist_behind = read_u16(wram::NEAREST_KART_DISTANCE_BEHIND_OFFSET)?;
+    let dist_ahead = read_u16(wram::NEAREST_KART_DISTANCE_AHEAD_OFFSET)?;
+    let ptr_behind = read_u16(wram::NEAREST_KART_PTR_BEHIND_OFFSET)?;
+    let ptr_ahead = read_u16(wram::NEAREST_KART_PTR_AHEAD_OFFSET)?;
+
+
+    let ptr = if dist_ahead < dist_behind {
+        if dist_ahead == wram::NO_NEARBY_KART_DISTANCE {
+            return None;
+        }
+        ptr_ahead
+    } else {
+        if dist_behind == wram::NO_NEARBY_KART_DISTANCE {
+            return None;
+        }
+        ptr_behind
+    };
+
+    wram::kart_slot_from_owner_addr(ptr)
+}
+
+pub fn suppress_cpu_nearest_kart_detection(ram: &mut [u8], human_kart_slots: &[u8]) {
+    let base = wram::racer_offset(wram::LOCAL_KART_SLOT);
+    let lanes = [
+        (wram::NEAREST_KART_DISTANCE_BEHIND_OFFSET, wram::NEAREST_KART_PTR_BEHIND_OFFSET),
+        (wram::NEAREST_KART_DISTANCE_AHEAD_OFFSET, wram::NEAREST_KART_PTR_AHEAD_OFFSET),
+    ];
+    for (dist_off, ptr_off) in lanes {
+        let dist_addr = base + dist_off;
+        let ptr_addr = base + ptr_off;
+        if dist_addr + 1 >= ram.len() || ptr_addr + 1 >= ram.len() {
+            continue;
+        }
+        let dist = u16::from_le_bytes([ram[dist_addr], ram[dist_addr + 1]]);
+        if dist == wram::NO_NEARBY_KART_DISTANCE {
+            continue; 
+        }
+        let ptr = u16::from_le_bytes([ram[ptr_addr], ram[ptr_addr + 1]]);
+        let Some(slot) = wram::kart_slot_from_owner_addr(ptr) else { continue };
+        if human_kart_slots.contains(&slot) {
+            continue; 
+        }
+        let [lo, hi] = wram::NO_NEARBY_KART_DISTANCE.to_le_bytes();
+        ram[dist_addr] = lo;
+        ram[dist_addr + 1] = hi;
+    }
+}
+
+pub fn suppress_cpu_doppler(ram: &mut [u8], human_kart_slots: &[u8]) {
+    let Some(nearest_slot) = nearest_kart_to_local_player(ram) else { return };
+    if human_kart_slots.contains(&nearest_slot) {
+        return;
+    }
+    let Some(&doppler) = ram.get(wram::DOPPLER_VALUE_ADDR) else { return };
+    let Some(&doppler_hi) = ram.get(wram::DOPPLER_VALUE_ADDR + 1) else { return };
+    if wram::DOPPLER_OLD_VALUE_ADDR + 1 >= ram.len() {
+        return;
+    }
+    ram[wram::DOPPLER_OLD_VALUE_ADDR] = doppler;
+    ram[wram::DOPPLER_OLD_VALUE_ADDR + 1] = doppler_hi;
+}
+
 pub fn restore_cpu_slot(ram: &mut [u8], kart_slot: u8, original: (u16, u16)) {
     let base = wram::racer_offset(kart_slot);
     if base + 0xD4 > ram.len() {
@@ -425,19 +527,24 @@ pub fn run_startup_placement(ram: &mut [u8], my_start_pos: u8, others: &[(u8, u8
 
     let occupied_kart_slots: Vec<u8> =
         std::iter::once(wram::LOCAL_KART_SLOT).chain(others.iter().map(|&(slot, _)| slot)).collect();
+
     remove_unoccupied_cpus(ram, &occupied_kart_slots);
 }
 
-fn apply_non_collision(ram: &mut [u8], kart_slot: u8) {
+fn set_z_high_byte(ram: &mut [u8], kart_slot: u8, high_byte: u8, caller: &str) {
     let base = wram::racer_offset(kart_slot);
-    let offset = base + wram::Z_POSITION_OFFSET;
-    if offset + 1 >= ram.len() {
-        eprintln!("writer: apply_non_collision: kart slot {kart_slot} Z-position offset falls outside WRAM, skipping");
+    let offset = base + wram::Z_POSITION_HIGH_BYTE_OFFSET;
+    if offset >= ram.len() {
+        eprintln!(
+            "writer: {caller}: kart slot {kart_slot} Z-position high-byte offset falls outside WRAM, skipping"
+        );
         return;
     }
-    let bytes = wram::Z_POSITION_MAX.to_le_bytes();
-    ram[offset] = bytes[0];
-    ram[offset + 1] = bytes[1];
+    ram[offset] = high_byte;
+}
+
+fn apply_non_collision(ram: &mut [u8], kart_slot: u8) {
+    set_z_high_byte(ram, kart_slot, wram::Z_POSITION_HIGH_BYTE_NONCOLLIDE, "apply_non_collision");
 }
 
 pub fn apply_non_collision_to_cpus(ram: &mut [u8], human_kart_slots: &[u8]) {
@@ -446,6 +553,12 @@ pub fn apply_non_collision_to_cpus(ram: &mut [u8], human_kart_slots: &[u8]) {
             continue;
         }
         apply_non_collision(ram, kart_slot);
+    }
+}
+
+pub fn ghost_non_collision_for(ram: &mut [u8], kart_slots: &[u8]) {
+    for &kart_slot in kart_slots {
+        set_z_high_byte(ram, kart_slot, wram::Z_POSITION_HIGH_BYTE_GHOST, "ghost_non_collision_for");
     }
 }
 
@@ -552,6 +665,14 @@ impl AutoFinisher {
 
     pub fn force_finish_all(&mut self, ram: &mut [u8]) {
         self.active = true;
+        for kart_slot in 0..wram::NUM_KART_SLOTS {
+            if self.confirmed[kart_slot as usize] {
+                let lap_offset = wram::racer_offset(kart_slot) + wram::CURRENT_LAP_OFFSET;
+                if lap_offset < ram.len() && ram[lap_offset] != wram::FINISHED_LAP_VALUE {
+                    ram[lap_offset] = wram::FINISHED_LAP_VALUE;
+                }
+            }
+        }
         self.drive(ram, 0..wram::NUM_KART_SLOTS);
     }
 }
@@ -1062,6 +1183,56 @@ impl LightningWatcher {
     }
 }
 
+#[derive(Default)]
+pub struct HeldItemWatcher {
+    prev_icon: Option<usize>,
+}
+
+impl HeldItemWatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn poll(&mut self, ram: &[u8]) -> Option<Option<usize>> {
+        let cur = wram::held_item_icon_index(ram, wram::LOCAL_KART_SLOT);
+        if cur == self.prev_icon {
+            return None;
+        }
+        self.prev_icon = cur;
+        Some(cur)
+    }
+}
+
+#[derive(Default)]
+pub struct CheckpointWatcher {
+    max_sent: u32,
+}
+
+impl CheckpointWatcher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn poll(&mut self, ram: &[u8]) -> Option<u32> {
+        let base = wram::racer_offset(wram::LOCAL_KART_SLOT);
+        let lap = *ram.get(base + wram::CURRENT_LAP_OFFSET)?;
+        if lap < wram::RACE_STARTED_LAP_VALUE || lap > wram::FINISHED_LAP_VALUE {
+            return None;
+        }
+        let cp = *ram.get(base + wram::CHECKPOINT_OFFSET)? as u32;
+        let per_lap = *ram.get(wram::CHECKPOINT_COUNT_ADDR)? as u32;
+        if per_lap == 0 || cp >= per_lap {
+            return None;
+        }
+        let progress = (lap - wram::RACE_STARTED_LAP_VALUE) as u32 * per_lap + cp;
+        if progress <= self.max_sent {
+            return None;
+        }
+        self.max_sent = progress;
+        Some(progress)
+    }
+}
+
 pub fn lightning_request_pending(ram: &[u8]) -> bool {
     read_mailbox_word(ram).is_some_and(|word| word & wram::LIGHTNING_REQUEST_BIT != 0)
 }
@@ -1326,6 +1497,37 @@ pub fn restore_item_box_vram(vram: &mut [u8], pristine: &PristineTileMap, tile_i
     }
 }
 
+pub fn place_kart_at_tt_spawn(ram: &mut [u8], kart_slot: u8, x: u16, y: u16) {
+    let base = wram::racer_offset(kart_slot);
+    if base + 0x2C > ram.len() {
+        eprintln!("writer: place_kart_at_tt_spawn: kart slot {kart_slot} struct falls outside WRAM, skipping");
+        return;
+    }
+
+    wr16(ram, base + 0x16, 0);
+    wr16(ram, base + wram::X_POSITION_OFFSET, x);
+    wr16(ram, base + 0x1A, 0);
+    wr16(ram, base + wram::Y_POSITION_OFFSET, y);
+    wr16(ram, base + 0x1E, 0);
+    wr16(ram, base + wram::Z_POSITION_OFFSET, 0);
+    wr16(ram, base + 0x22, 0);
+    wr16(ram, base + 0x24, 0);
+    wr16(ram, base + 0x26, 0);
+    wr16(ram, base + 0x28, 0);
+    wr16(ram, base + 0x2A, 0);
+}
+pub fn place_all_at_tt_spawn(ram: &mut [u8], kart_slots: &[u8], track_index: u8) {
+    let Some((x, y)) = wram::tt_spawn_point_for_track(track_index) else {
+        eprintln!(
+            "writer: place_all_at_tt_spawn: no TT spawn point recorded for track_index {track_index}, leaving karts at GP grid positions"
+        );
+        return;
+    };
+    for &kart_slot in kart_slots {
+        place_kart_at_tt_spawn(ram, kart_slot, x, y);
+    }
+}
+
 pub fn restore_coin_vram(vram: &mut [u8], pristine: &PristineTileMap, tile_index: u16) {
     let byte_offset = (tile_index as usize) * 2;
     if byte_offset < vram.len() {
@@ -1372,4 +1574,17 @@ pub fn try_apply_collectible_vram_update(
     ram[wram::VRAM_UPDATE_GROUP_ADDR + 1] = group_bytes[1];
 
     true
+}
+
+pub fn inject_custom_tiles(vram: &mut [u8]) {
+    let start = wram::KART_SPRITE_VRAM_BYTE_OFFSET;
+    let end = start + 64;
+    if end > vram.len() {
+        eprintln!(
+            "inject_custom_tiles: VRAM region {start:#x}..{end:#x} out of range (vram len {:#x}), skipping",
+            vram.len()
+        );
+        return;
+    }
+    vram[start..end].copy_from_slice(&wram::KART_SPRITE_REPLACEMENT_BYTES);
 }

@@ -53,7 +53,21 @@ struct OutMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     sync_rng: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    broadcast_items: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     race_timeout_secs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    game_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    track_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    option: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nonce: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    held_item: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<u32>,
 }
 
 impl OutMessage {
@@ -78,14 +92,21 @@ impl OutMessage {
             sync_coins: None,
             coin_respawn: None,
             sync_rng: None,
+            broadcast_items: None,
             race_timeout_secs: None,
+            game_mode: None,
+            track_mode: None,
+            option: None,
+            nonce: None,
+            held_item: None,
+            progress: None,
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum Request {
-    CreateRoom { name: String, public: bool },
+    CreateRoom { name: String, public: bool, game_mode: String },
     JoinRoom { name: String, code: String },
     ListRooms,
     StartRoom { start_track: i32, cc: i32 },
@@ -96,26 +117,34 @@ pub enum Request {
     ThrowItem { item_type: u8, alt_direction: bool, evicted_owner_slot: Option<i32> },
     ItemUsed { owner_slot: i32 },
     ItemDespawning { owner_slot: i32 },
+    ItemHeld { icon: Option<u8> },
+    Checkpoint { progress: u32 },
     CollectibleTaken { tile_index: u16, tile_byte0: u8, tile_byte1: Option<u8> },
     EnteredLap2,
     LightningUsed,
+    Ping { nonce: u32 },
+    Vote { option: u8 },
     SetRoomOptions {
         sync_item_boxes: Option<bool>,
         item_box_respawn: Option<bool>,
         sync_coins: Option<bool>,
         coin_respawn: Option<bool>,
         sync_rng: Option<bool>,
+        broadcast_items: Option<bool>,
         race_timeout_secs: Option<u32>,
         cc: Option<i32>,
+        game_mode: Option<String>,
+        track_mode: Option<String>,
     },
 }
 
 impl From<Request> for OutMessage {
     fn from(req: Request) -> Self {
         match req {
-            Request::CreateRoom { name, public } => OutMessage {
+            Request::CreateRoom { name, public, game_mode } => OutMessage {
                 name: Some(name),
                 public: Some(public),
+                game_mode: Some(game_mode),
                 ..OutMessage::bare("create_room")
             },
             Request::JoinRoom { name, code } => OutMessage {
@@ -148,30 +177,40 @@ impl From<Request> for OutMessage {
             Request::ItemDespawning { owner_slot } => {
                 OutMessage { owner_slot: Some(owner_slot), ..OutMessage::bare("item_despawning") }
             }
+            Request::ItemHeld { icon } => OutMessage { held_item: icon, ..OutMessage::bare("item_held") },
             Request::CollectibleTaken { tile_index, tile_byte0, tile_byte1 } => OutMessage {
                 tile_index: Some(tile_index),
                 tile_byte0: Some(tile_byte0),
                 tile_byte1,
                 ..OutMessage::bare("collectible_taken")
             },
+            Request::Checkpoint { progress } => OutMessage { progress: Some(progress), ..OutMessage::bare("checkpoint") },
             Request::EnteredLap2 => OutMessage::bare("entered_lap2"),
             Request::LightningUsed => OutMessage::bare("lightning_used"),
+            Request::Ping { nonce } => OutMessage { nonce: Some(nonce), ..OutMessage::bare("ping") },
+            Request::Vote { option } => OutMessage { option: Some(option), ..OutMessage::bare("vote") },
             Request::SetRoomOptions {
                 sync_item_boxes,
                 item_box_respawn,
                 sync_coins,
                 coin_respawn,
                 sync_rng,
+                broadcast_items,
                 race_timeout_secs,
                 cc,
+                game_mode,
+                track_mode,
             } => OutMessage {
                 sync_item_boxes,
                 item_box_respawn,
                 sync_coins,
                 coin_respawn,
                 sync_rng,
+                broadcast_items,
                 race_timeout_secs,
                 cc,
+                game_mode,
+                track_mode,
                 ..OutMessage::bare("set_room_options")
             },
         }
@@ -249,16 +288,30 @@ struct RoomState {
     coin_respawn: bool,
     #[serde(default = "default_true")]
     sync_rng: bool,
+    #[serde(default = "default_true")]
+    broadcast_items: bool,
     #[serde(default = "default_race_timeout_secs")]
     race_timeout_secs: u32,
+    #[serde(default = "default_game_mode")]
+    game_mode: String,
+    #[serde(default = "default_track_mode")]
+    track_mode: String,
 }
 
 fn default_true() -> bool {
     true
 }
 
+fn default_game_mode() -> String {
+    "gp".to_string()
+}
+
+fn default_track_mode() -> String {
+    "ordered".to_string()
+}
+
 fn default_cc() -> i32 {
-    3
+    4
 }
 
 fn default_race_timeout_secs() -> u32 {
@@ -270,6 +323,28 @@ struct RaceStart {
     rng_seed: i32,
     slot: i32,
     start_pos: Option<i32>,
+    #[serde(default)]
+    track: Option<i32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct VoteStartMsg {
+    options: Vec<i32>,
+    #[serde(default)]
+    duration_ms: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct VoteUpdateMsg {
+    counts: Vec<i32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct VoteResultMsg {
+    winner_index: i32,
+    track: i32,
+    #[serde(default)]
+    counts: Vec<i32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -290,6 +365,20 @@ struct ItemUsedMsg {
 #[derive(Debug, Clone, Deserialize)]
 struct LightningUsedMsg {
     thrower_slot: i32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ItemHeldMsg {
+    owner_slot: i32,
+    #[serde(default)]
+    held_item: Option<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CheckpointGapMsg {
+    slot: i32,
+    #[serde(default)]
+    gap_ms: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -339,9 +428,15 @@ pub enum ServerEvent {
         sync_coins: bool,
         coin_respawn: bool,
         sync_rng: bool,
+        broadcast_items: bool,
         race_timeout_secs: u32,
+        game_mode: String,
+        track_mode: String,
     },
-    RaceStart { rng_seed: i32, slot: i32, start_pos: Option<i32> },
+    RaceStart { rng_seed: i32, slot: i32, start_pos: Option<i32>, track: Option<i32> },
+    VoteStart { options: Vec<i32>, duration_ms: u32 },
+    VoteUpdate { counts: Vec<i32> },
+    VoteResult { winner_index: i32, track: i32, counts: Vec<i32> },
     RoomClosed { reason: String },
     Kicked,
     Left,
@@ -349,11 +444,21 @@ pub enum ServerEvent {
     ItemSpawn { thrower_slot: i32, item_type: u8, alt_direction: bool, evicted_owner_slot: Option<i32> },
     ItemUsed { owner_slot: i32 },
     ItemDespawning { owner_slot: i32 },
+    ItemHeld { owner_slot: i32, icon: Option<u8> },
+    CheckpointGap { slot: i32, gap_ms: i64 },
     CollectibleTaken { tile_index: u16, tile_byte0: u8, tile_byte1: Option<u8> },
     CollectibleRespawned { tile_index: u16, is_item_box: bool },
     Lap2Entered,
+    AllFinished,
     LightningUsed { thrower_slot: i32 },
+    Pong { nonce: u32 },
     Disconnected,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PongMsg {
+    #[serde(default)]
+    nonce: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -425,12 +530,27 @@ fn parse_event(line: &str) -> Option<ServerEvent> {
                 sync_coins: m.sync_coins,
                 coin_respawn: m.coin_respawn,
                 sync_rng: m.sync_rng,
+                broadcast_items: m.broadcast_items,
                 race_timeout_secs: m.race_timeout_secs,
+                game_mode: m.game_mode,
+                track_mode: m.track_mode,
             })
         }
         "race_start" => {
             let m: RaceStart = parse_or_log!(RaceStart, "race_start", line)?;
-            Some(ServerEvent::RaceStart { rng_seed: m.rng_seed, slot: m.slot, start_pos: m.start_pos })
+            Some(ServerEvent::RaceStart { rng_seed: m.rng_seed, slot: m.slot, start_pos: m.start_pos, track: m.track })
+        }
+        "vote_start" => {
+            let m: VoteStartMsg = parse_or_log!(VoteStartMsg, "vote_start", line)?;
+            Some(ServerEvent::VoteStart { options: m.options, duration_ms: m.duration_ms })
+        }
+        "vote_update" => {
+            let m: VoteUpdateMsg = parse_or_log!(VoteUpdateMsg, "vote_update", line)?;
+            Some(ServerEvent::VoteUpdate { counts: m.counts })
+        }
+        "vote_result" => {
+            let m: VoteResultMsg = parse_or_log!(VoteResultMsg, "vote_result", line)?;
+            Some(ServerEvent::VoteResult { winner_index: m.winner_index, track: m.track, counts: m.counts })
         }
         "room_closed" => {
             let m: RoomClosed = parse_or_log!(RoomClosed, "room_closed", line)?;
@@ -453,6 +573,14 @@ fn parse_event(line: &str) -> Option<ServerEvent> {
             let m: ItemUsedMsg = parse_or_log!(ItemUsedMsg, "item_despawning", line)?;
             Some(ServerEvent::ItemDespawning { owner_slot: m.owner_slot })
         }
+        "item_held" => {
+            let m: ItemHeldMsg = parse_or_log!(ItemHeldMsg, "item_held", line)?;
+            Some(ServerEvent::ItemHeld { owner_slot: m.owner_slot, icon: m.held_item })
+        }
+        "checkpoint_gap" => {
+            let m: CheckpointGapMsg = parse_or_log!(CheckpointGapMsg, "checkpoint_gap", line)?;
+            Some(ServerEvent::CheckpointGap { slot: m.slot, gap_ms: m.gap_ms })
+        }
         "collectible_taken" => {
             let m: CollectibleTakenMsg = parse_or_log!(CollectibleTakenMsg, "collectible_taken", line)?;
             Some(ServerEvent::CollectibleTaken {
@@ -468,6 +596,7 @@ fn parse_event(line: &str) -> Option<ServerEvent> {
         "kicked" => Some(ServerEvent::Kicked),
         "left" => Some(ServerEvent::Left),
         "lap2_entered" => Some(ServerEvent::Lap2Entered),
+        "all_finished" => Some(ServerEvent::AllFinished),
         "lightning_used" => {
             let m: LightningUsedMsg = parse_or_log!(LightningUsedMsg, "lightning_used", line)?;
             Some(ServerEvent::LightningUsed { thrower_slot: m.thrower_slot })
@@ -475,6 +604,10 @@ fn parse_event(line: &str) -> Option<ServerEvent> {
         "error" => {
             let m: ErrorMsg = parse_or_log!(ErrorMsg, "error", line)?;
             Some(ServerEvent::Error { reason: m.reason, message: m.message })
+        }
+        "pong" => {
+            let m: PongMsg = parse_or_log!(PongMsg, "pong", line)?;
+            Some(ServerEvent::Pong { nonce: m.nonce })
         }
         other => {
             eprintln!("net: unrecognized message type from server: {other:?} (line: {line})");

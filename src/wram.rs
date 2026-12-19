@@ -9,9 +9,19 @@ pub const RACE_STARTED_LAP_VALUE: u8 = 0x80;
 pub const CURRENT_LAP_LAP2_VALUE: u8 = 0x81;
 pub const FINISHED_LAP_VALUE: u8 = 0x85;
 pub const Z_POSITION_OFFSET: usize = 0x20;
-pub const Z_POSITION_MAX: u16 = 0xFFFF;
+
+pub const Z_POSITION_HIGH_BYTE_OFFSET: usize = 0x21;
+pub const Z_POSITION_HIGH_BYTE_NONCOLLIDE: u8 = 0xFF;
+pub const Z_POSITION_HIGH_BYTE_GHOST: u8 = 0x01;
+pub const CHECKPOINT_OFFSET: usize = 0xC0;
+pub const CHECKPOINT_COUNT_ADDR: usize = 0x0148;
 pub const CURRENT_TILE_INDEX_OFFSET: usize = 0x58;
 pub const CURRENT_TILE_TYPE_OFFSET: usize = 0x68;
+
+pub const TOP_SCREEN_SPRITE_Y_OFFSET: usize = 0x2E;
+pub const TOP_SCREEN_SPRITE_TEMP_Y_OFFSET: usize = 0x38;
+pub const BOTTOM_SCREEN_SPRITE_Y_OFFSET: usize = 0x34;
+pub const BOTTOM_SCREEN_SPRITE_TEMP_Y_OFFSET: usize = 0x3A;
 
 pub const RNG_ADDR: usize = 0x1F26;
 
@@ -20,12 +30,23 @@ pub const GAMEMODE_NONE: u8 = 0x00;
 pub const GAMEMODE_IN_RACE: u8 = 0x02;
 pub const GAMEMODE_TITLE: u8 = 0x04;
 pub const GAMEMODE_TRACK_SELECT: u8 = 0x08;
+pub const GAMEMODE_RESULTS: u8 = 0x0A;
+
+pub const RESULTS_READY_ADDR: usize = 0x1980;
+pub const RESULTS_READY_VALUE: u16 = 0x000F;
 pub const CUP_NUMBER_ADDR: usize = 0x0150;
 pub const RACE_NUMBER_ADDR: usize = 0x0152;
 pub const RACE_CC_ADDR: usize = 0x0030;
 pub const CC_50: u8 = 0x00;
 pub const CC_100: u8 = 0x02;
 pub const CC_150: u8 = 0x04;
+
+pub const LAP_COUNTER_DISPLAY_ADDR: usize = 0x0154;
+pub const LAP_COUNTER_BASE_SUBTRAHEND: u8 = 0x7E;
+pub const LAP_COUNTER_CLAMP_FLOOR_SOURCE: u8 = 0x80;
+pub const LAP_COUNTER_CLAMP_FLOOR_VALUE: u8 = 0x02;
+pub const LAP_COUNTER_CLAMP_CEILING_SOURCE: u8 = 0x84;
+pub const LAP_COUNTER_CLAMP_CEILING_VALUE: u8 = 0x06;
 
 pub fn cc_label(cc: u8) -> &'static str {
     match cc {
@@ -43,6 +64,8 @@ pub const PAUSE_MENU_OPEN_BIT: u8 = 0x80;
 pub const MAILBOX_ADDR: usize = 0x0E58;
 pub const CAN_ENTER_RACE_BIT: u8 = 0b0000_0001;
 pub const ALL_READY_BIT: u8 = 0b0000_0010;
+pub const TT_COLLISION_DISABLE_BIT: u8 = 0b0000_0100;
+
 
 pub const ITEM_SLOTS_ADDR: usize = 0x1A00;
 pub const ITEM_SLOT_SIZE: usize = 0x80;
@@ -121,18 +144,114 @@ pub const TRACK_ID_FISH_KB2: u8 = 16;
 pub const TRACK_IDS_THWOMP: [u8; 4] = [3, 8, 13, 19];
 pub const TRACK_IDS_MOLES: [u8; 2] = [7, 15];
 
+pub const ENGINE_PITCH_OFFSET: usize = 0xC2;
+
+pub const NEAREST_KART_DISTANCE_BEHIND_OFFSET: usize = 0x90;
+pub const NEAREST_KART_DISTANCE_AHEAD_OFFSET: usize = 0x92;
+pub const NEAREST_KART_PTR_BEHIND_OFFSET: usize = 0x94;
+pub const NEAREST_KART_PTR_AHEAD_OFFSET: usize = 0x96;
+pub const NO_NEARBY_KART_DISTANCE: u16 = 0xFFFF;
+
+pub const DOPPLER_VALUE_ADDR: usize = 0x0E14;
+pub const DOPPLER_OLD_VALUE_ADDR: usize = 0x0E16;
+
 pub const CHARACTER_NUMBER_OFFSET: usize = 0x12;
 pub const NUM_CHARACTERS: usize = 8;
 
-pub const GP_RESULTS_HOOK_ROM_OFFSET: usize = 0x5C443; 
-pub const GP_RESULTS_LOOP_END_ROM_OFFSET: usize = 0x5C459; 
+pub const NUM_HELD_ITEM_ICONS: usize = 8;
 
-pub const GP_RESULTS_NAME_TABLE_ADDR: usize = 0x1F40; 
-pub const GP_RESULTS_ENTRY_STRIDE: usize = 8; 
+pub const P1_ITEM_BOX_STATE_ADDR: usize = 0x0D71;
+pub const P1_PREDETERMINED_ITEM_ADDR: usize = 0x0D7C;
+pub const ITEM_BOX_STATE_FLASHING: u8 = 0x80;
+pub const ITEM_BOX_STATE_READY: u8 = 0xC0;
 
-pub const GLYPH_PTR_HIGH_BYTE: u8 = 0x20; 
-pub const GLYPH_TILE_A: u8 = 0x0A; 
-pub const GLYPH_TILE_DOTS: u8 = 0x25; 
+pub fn item_id_to_icon_index(id: u8) -> Option<usize> {
+    match id {
+        0x00..=0x05 => Some(id as usize),
+        0x07 => Some(6),
+        0x08 => Some(7),
+        _ => None,
+    }
+}
+
+pub fn held_item_icon_index(ram: &[u8], kart_slot: u8) -> Option<usize> {
+    if kart_slot != LOCAL_KART_SLOT {
+        return None;
+    }
+    let state = *ram.get(P1_ITEM_BOX_STATE_ADDR)?;
+    if state != ITEM_BOX_STATE_FLASHING && state != ITEM_BOX_STATE_READY {
+        return None;
+    }
+    item_id_to_icon_index(*ram.get(P1_PREDETERMINED_ITEM_ADDR)?)
+}
+
+pub const X_POSITION_OFFSET: usize = 0x18;
+pub const Y_POSITION_OFFSET: usize = 0x1C;
+
+pub const TT_SPAWN_POINTS: &[(&str, u16, u16)] = &[
+    ("MC1", 0x03A0, 0x023C),
+    ("DP1", 0x0088, 0x020C),
+    ("GV1", 0x03C0, 0x0250),
+    ("BC1", 0x0398, 0x029C),
+    ("MC2", 0x0390, 0x01B4),
+    ("CI1", 0x0378, 0x023C),
+    ("GV2", 0x0060, 0x0130),
+    ("DP2", 0x0398, 0x0250),
+    ("BC2", 0x0048, 0x0170),
+    ("MC3", 0x0058, 0x01BC),
+    ("KB1", 0x00B0, 0x0110),
+    ("CI2", 0x0066, 0x029C),
+    ("VL1", 0x00B8, 0x021C),
+    ("BC3", 0x0398, 0x0140),
+    ("MC4", 0x03A0, 0x023C),
+    ("DP3", 0x007A, 0x0220),
+    ("KB2", 0x02C0, 0x0138),
+    ("GV3", 0x0060, 0x0130),
+    ("VL2", 0x0370, 0x0204),
+    ("RR", 0x0046, 0x01C0),
+];
+
+pub fn tt_spawn_point_for_track(track_index: u8) -> Option<(u16, u16)> {
+    TT_SPAWN_POINTS.get(track_index as usize).map(|&(_, x, y)| (x, y))
+}
+
+pub const GP_RESULTS_HOOK_ROM_OFFSET: usize = 0x5C443;
+pub const GP_RESULTS_LOOP_END_ROM_OFFSET: usize = 0x5C459;
+
+pub const GP_RESULTS_NAME_TABLE_ADDR: usize = 0x1F40;
+pub const GP_RESULTS_ENTRY_STRIDE: usize = 8;
+
+pub const KART_SPRITE_VRAM_BYTE_OFFSET: usize = 0x8BC0;
+pub const KART_SPRITE_REPLACEMENT_BYTES: [u8; 64] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xFE, 0xAA, 0xFE, 0xD4, 0xFE, 0xAA, 0xFE, 0xD4, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+pub const GLYPH_PTR_HIGH_BYTE: u8 = 0x20;
+pub const GLYPH_TILE_A: u8 = 0x0A;
+pub const GLYPH_TILE_DOTS: u8 = 0x25;
+
+pub const DRIVER_RANK_ORDER_TABLE_ADDR: usize = 0x010E;
+pub const DRIVER_RANK_ORDER_TABLE_SIZE: usize = 16;
+
+pub fn rank_ordered_kart_slots(ram: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(NUM_KART_SLOTS as usize);
+    for i in 0..(DRIVER_RANK_ORDER_TABLE_SIZE / 2) {
+        let addr = DRIVER_RANK_ORDER_TABLE_ADDR + i * 2;
+        let Some(lo) = ram.get(addr) else { break };
+        let Some(hi) = ram.get(addr + 1) else { break };
+        let base = (*lo as u16) | ((*hi as u16) << 8);
+        if base == 0 {
+            continue;
+        }
+        if let Some(kart_slot) = kart_slot_from_owner_addr(base) {
+            out.push(kart_slot);
+        }
+    }
+    out
+}
 
 pub fn racer_offset(kart_slot: u8) -> usize {
     RACER_STRUCT_BASE + (kart_slot as usize) * RACER_STRUCT_SIZE
